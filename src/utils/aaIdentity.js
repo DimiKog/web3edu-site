@@ -117,6 +117,18 @@ export function saveIdentityState(nextState) {
   return merged;
 }
 
+/**
+ * Replace durable identity JSON entirely (no merge with prior storage).
+ * Used by verified mint commit so stale foreign fields cannot survive.
+ */
+export function replaceIdentityState(nextState) {
+  if (typeof window === "undefined") return;
+  if (!nextState || typeof nextState !== "object") return;
+  const replaced = { ...nextState, updatedAt: Date.now() };
+  window.localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(replaced));
+  return replaced;
+}
+
 export function clearIdentityState() {
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(IDENTITY_STORAGE_KEY);
