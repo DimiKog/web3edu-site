@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { useAccount } from "wagmi";
+import { useAccount, useConfig } from "wagmi";
+import { getAccount } from "wagmi/actions";
 import { ethers } from "ethers";
 import PageShell from "../components/PageShell.jsx";
 import identityIcon from "../assets/icons/identity-icon.webp";
@@ -13,8 +14,25 @@ import {
 import { pickSmartAccountFromPayload } from "../utils/aaResolvePayload.js";
 import { getOwnerWallet, readConnectedEoaAddress } from "../utils/aaIdentity.js";
 import { useIdentity } from "../context/useIdentity.js";
+import { useSocialIdentity } from "../context/SocialIdentityContext.jsx";
 import { normalizeEvmAddress } from "../utils/evmAddress.js";
 import { redirectToJoin } from "../utils/identityReadiness.js";
+import {
+  getSocialIdentityAaAddress,
+  hasUsableSocialIdentityPayload,
+} from "../utils/socialIdentityPayload.js";
+import {
+  completeMintOnboardingAfterConfirmation,
+  createMintOperationFreshnessPredicate,
+  evaluateMintFreshness,
+} from "../utils/mintIdentityCompletion.js";
+import {
+  MINT_RECOVERY_PHASE,
+  classifyMintRecoveryAction,
+  createMintRecoveryRecord,
+  mintRecoveryBlocksNewCreate,
+  upgradeMintRecoveryToConfirmedPending,
+} from "../utils/mintIdentityRecovery.js";
 
 const CONTENT = {
   en: {
@@ -26,11 +44,29 @@ const CONTENT = {
     buttonIdle: "Create Profile",
     buttonGoDashboard: "Go to Dashboard",
     buttonBusy: "Creating...",
+    buttonRetryVerify: "Retry verification",
+    buttonResumeSubmitted: "Check transaction status",
     statusMinting: "Creating your profile…",
+    statusPendingVerification:
+      "Transaction confirmed. Waiting for identity verification…",
+    statusSubmittedRecovery:
+      "A profile transaction was already submitted. Checking status will not create a new mint.",
+    statusReconnectRecovery:
+      "Reconnect the original wallet to finish identity setup. Creating a new profile is blocked until this completes or fails.",
+    statusSocialBlocksRecovery:
+      "A Web3Edu account session is active. Wallet mint recovery will not be applied to the social identity.",
+    statusPersistedContextChanged:
+      "Identity was saved for the minting wallet, but this session no longer matches. Navigation was skipped to preserve isolation.",
     errors: {
       generic: "Profile creation failed.",
       verifyFailed:
         "Could not verify your identity. Check your connection and try again.",
+      staleContext:
+        "Wallet or account context changed during setup. Your transaction may still complete on-chain — reconnect the original account and continue recovery.",
+      pendingVerification:
+        "Your profile transaction confirmed, but identity verification is still pending. Retry verification without creating a new profile.",
+      duplicateCreateBlocked:
+        "A previous profile transaction is still in recovery. Use status check / verification instead of creating again.",
     },
   },
   gr: {
@@ -42,11 +78,29 @@ const CONTENT = {
     buttonIdle: "Δημιούργησε Προφίλ",
     buttonGoDashboard: "Πίνακας ελέγχου",
     buttonBusy: "Δημιουργείται…",
+    buttonRetryVerify: "Επανάληψη επαλήθευσης",
+    buttonResumeSubmitted: "Έλεγχος κατάστασης συναλλαγής",
     statusMinting: "Δημιουργία προφίλ…",
+    statusPendingVerification:
+      "Η συναλλαγή επιβεβαιώθηκε. Αναμονή επαλήθευσης ταυτότητας…",
+    statusSubmittedRecovery:
+      "Έχει ήδη υποβληθεί συναλλαγή προφίλ. Ο έλεγχος κατάστασης δεν δημιουργεί νέο mint.",
+    statusReconnectRecovery:
+      "Επανασύνδεσε το αρχικό πορτοφόλι για να ολοκληρώσεις τη ρύθμιση. Η νέα δημιουργία είναι μπλοκαρισμένη μέχρι να ολοκληρωθεί ή να αποτύχει.",
+    statusSocialBlocksRecovery:
+      "Υπάρχει ενεργή συνεδρία λογαριασμού Web3Edu. Η ανάκτηση mint πορτοφολιού δεν εφαρμόζεται στην social ταυτότητα.",
+    statusPersistedContextChanged:
+      "Η ταυτότητα αποθηκεύτηκε για το πορτοφόλι mint, αλλά η συνεδρία δεν ταιριάζει πια. Η πλοήγηση παραλείφθηκε για απομόνωση.",
     errors: {
       generic: "Η δημιουργία προφίλ απέτυχε.",
       verifyFailed:
         "Δεν ήταν δυνατή η επαλήθευση της ταυτότητας. Έλεγξε τη σύνδεση και δοκίμασε ξανά.",
+      staleContext:
+        "Το πορτοφόλι ή το πλαίσιο λογαριασμού άλλαξε κατά τη ρύθμιση. Η συναλλαγή μπορεί να ολοκληρωθεί on-chain — επανασύνδεσε τον αρχικό λογαριασμό και συνέχισε την ανάκτηση.",
+      pendingVerification:
+        "Η συναλλαγή προφίλ επιβεβαιώθηκε, αλλά η επαλήθευση ταυτότητας εκκρεμεί. Επανάλαβε την επαλήθευση χωρίς νέα δημιουργία προφίλ.",
+      duplicateCreateBlocked:
+        "Προηγούμενη συναλλαγή προφίλ είναι σε ανάκτηση. Χρησιμοποίησε έλεγχο κατάστασης / επαλήθευση αντί για νέα δημιουργία.",
     },
   },
 };
@@ -65,67 +119,6 @@ function pickSmartAccount(payload) {
     payload.tokenHolder ??
     null
   );
-}
-
-/** AA v2: POST /aa/identity/resolve is the only verification source. */
-function identityVerifiedFromResolve(resolved) {
-  return (
-    Boolean(resolved) &&
-    (resolved.alreadyMinted === true ||
-      resolved.tokenId != null ||
-      resolved.token_id != null)
-  );
-}
-
-/** Mint / post-mint: retry resolve while indexer catches up (smartAccount + owner). */
-async function resolveIdentityAfterMintWithRetry(anchor, owner) {
-  let resolved = null;
-  let attempts = 0;
-
-  while (attempts < 6) {
-    try {
-      resolved = await resolveIdentity({
-        address: anchor,
-        owner,
-        includeOwnerWithAddress: true,
-      });
-
-      if (
-        resolved &&
-        (resolved.alreadyMinted === true ||
-          resolved.tokenId != null ||
-          resolved.token_id != null)
-      ) {
-        break;
-      }
-    } catch {
-      /* indexing or transient API error — retry */
-    }
-
-    await sleep(1000);
-    attempts++;
-  }
-
-  if (import.meta.env.DEV) {
-    console.log("FINAL RESOLVE AFTER RETRY", {
-      attempts,
-      resolved,
-    });
-  }
-
-  if (!resolved || !identityVerifiedFromResolve(resolved)) {
-    if (import.meta.env.DEV) {
-      // eslint-disable-next-line no-console -- dev-only indexing hint
-      console.warn("Resolve not yet indexed — continuing with fallback", {
-        attempts,
-        resolved,
-      });
-    }
-
-    return resolved ?? { fallback: true };
-  }
-
-  return resolved;
 }
 
 /**
@@ -187,15 +180,6 @@ async function resolveSigningOwner({ address, isConnected, lang }) {
   return { owner, signerType: "local", messageSigner: ownerWallet };
 }
 
-function checksumOwnerForIdentity(addr) {
-  if (!addr || typeof addr !== "string") return addr;
-  try {
-    return ethers.getAddress(addr);
-  } catch {
-    return addr;
-  }
-}
-
 function pickReceiptTxHash(receipt) {
   const candidates = [
     receipt?.txHash,
@@ -217,7 +201,9 @@ const MINT_STAGE = {
   SUBMITTED: "submitted",
   WAITING_INCLUSION: "waiting_inclusion",
   CONFIRMED: "confirmed",
+  PENDING_VERIFICATION: "pending_verification",
   FAILED: "failed",
+  STALE: "stale",
 };
 
 const RECEIPT_POLL_TIMEOUT_MS = 14_000;
@@ -294,15 +280,58 @@ export default function MintIdentity({ lang = "en" }) {
   const t = useMemo(() => CONTENT[lang] || CONTENT.en, [lang]);
   const navigate = useNavigate();
   const { address, isConnected } = useAccount();
-  const { setIdentity, isIdentityReady: identityReady } = useIdentity();
+  const wagmiConfig = useConfig();
+  const { commitVerifiedWalletIdentity, isIdentityReady: identityReady } = useIdentity();
+  const { socialIdentity, isOidcAuthenticated } = useSocialIdentity();
   const location = useLocation();
   const [isMinting, setIsMinting] = useState(false);
+  const [isVerifying, setIsVerifying] = useState(false);
   const [mintStage, setMintStage] = useState(MINT_STAGE.IDLE);
   const [error, setError] = useState(null);
   const [resolvedDebug, setResolvedDebug] = useState(null);
   const [longWait, setLongWait] = useState(false);
   /** Prefetch via resolve so the CTA reflects indexed identity (not build-only). */
   const [alreadyMintedPreview, setAlreadyMintedPreview] = useState(null);
+  const [mintRecovery, setMintRecovery] = useState(null);
+
+  const mintOpSeqRef = useRef(0);
+  const mintAbortRef = useRef(null);
+  const mintRecoveryRef = useRef(null);
+  const hasActiveSocialAa = Boolean(
+    isOidcAuthenticated &&
+      hasUsableSocialIdentityPayload(socialIdentity) &&
+      normalizeEvmAddress(getSocialIdentityAaAddress(socialIdentity))
+  );
+  const mintLiveRef = useRef({
+    isOidcAuthenticated: false,
+    hasActiveSocialAa: false,
+  });
+  mintLiveRef.current = {
+    isOidcAuthenticated: Boolean(isOidcAuthenticated),
+    hasActiveSocialAa,
+  };
+
+  const invalidateMintOperations = useCallback(() => {
+    mintOpSeqRef.current += 1;
+    if (mintAbortRef.current) {
+      try {
+        mintAbortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      mintAbortRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    invalidateMintOperations();
+  }, [address, isOidcAuthenticated, hasActiveSocialAa, invalidateMintOperations]);
+
+  useEffect(() => {
+    return () => {
+      invalidateMintOperations();
+    };
+  }, [invalidateMintOperations]);
 
   useEffect(() => {
     if (!identityReady) return;
@@ -394,20 +423,417 @@ export default function MintIdentity({ lang = "en" }) {
         ? {
             waiting: "Αναμονή για inclusion",
             confirmed: "Επιβεβαιώθηκε on-chain",
+            pending: "Αναμονή επαλήθευσης",
           }
         : {
             waiting: "Waiting for inclusion",
             confirmed: "Confirmed on-chain",
+            pending: "Pending verification",
           },
     [lang]
   );
 
   const activeStageLabel =
-    mintStage === MINT_STAGE.CONFIRMED
-      ? stageLabels.confirmed
-      : stageLabels.waiting;
+    mintStage === MINT_STAGE.PENDING_VERIFICATION
+      ? stageLabels.pending
+      : mintStage === MINT_STAGE.CONFIRMED
+        ? stageLabels.confirmed
+        : stageLabels.waiting;
+
+  const beginMintOperation = useCallback(
+    (requestOwner) => {
+      if (mintAbortRef.current) {
+        try {
+          mintAbortRef.current.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      const controller =
+        typeof AbortController !== "undefined" ? new AbortController() : null;
+      mintAbortRef.current = controller;
+      const mySeq = ++mintOpSeqRef.current;
+      const requestOwnerNorm = normalizeEvmAddress(requestOwner);
+      const startedWithLiveWallet = Boolean(
+        normalizeEvmAddress(getAccount(wagmiConfig).address) ||
+          normalizeEvmAddress(address)
+      );
+      const requestOidcAuthenticated = Boolean(isOidcAuthenticated);
+      const isOperationFresh = createMintOperationFreshnessPredicate({
+        operationId: mySeq,
+        getCurrentOperationId: () => mintOpSeqRef.current,
+        requestOwner: requestOwnerNorm,
+        getLiveOwner: () => normalizeEvmAddress(getAccount(wagmiConfig).address),
+        requestOidcAuthenticated,
+        getLiveOidcAuthenticated: () => mintLiveRef.current.isOidcAuthenticated,
+        getLiveHasActiveSocialAa: () => mintLiveRef.current.hasActiveSocialAa,
+        requireLiveOwner: startedWithLiveWallet,
+      });
+      return {
+        mySeq,
+        signal: controller?.signal,
+        isOperationFresh,
+        requestOwnerNorm,
+        startedWithLiveWallet,
+      };
+    },
+    [address, isOidcAuthenticated, wagmiConfig]
+  );
+
+  const storeMintRecovery = useCallback((recovery) => {
+    mintRecoveryRef.current = recovery;
+    setMintRecovery(recovery);
+  }, []);
+
+  const clearMintRecovery = useCallback(() => {
+    mintRecoveryRef.current = null;
+    setMintRecovery(null);
+  }, []);
+
+  const liveRecoveryContext = useCallback(() => {
+    return {
+      liveOwner: normalizeEvmAddress(getAccount(wagmiConfig).address),
+      liveOidcAuthenticated: Boolean(mintLiveRef.current.isOidcAuthenticated),
+      liveHasActiveSocialAa: Boolean(mintLiveRef.current.hasActiveSocialAa),
+    };
+  }, [wagmiConfig]);
+
+  const recoveryAction = useMemo(
+    () => classifyMintRecoveryAction(mintRecovery, liveRecoveryContext()),
+    // liveRecoveryContext reads latest wagmi/OIDC; recompute when address/social change
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional live snapshot deps
+    [mintRecovery, address, isOidcAuthenticated, hasActiveSocialAa, liveRecoveryContext]
+  );
+
+  const applyCompletionResult = useCallback(
+    (completion, { anchor, owner, signerType, successPath, build, requireLiveOwner = true }) => {
+      if (completion.status === "completed") {
+        clearMintRecovery();
+        setError(null);
+        setMintStage(MINT_STAGE.CONFIRMED);
+        setIsMinting(false);
+        setIsVerifying(false);
+        setResolvedDebug((prev) =>
+          prev
+            ? {
+                ...prev,
+                resolveVerified: true,
+                resolvedTokenId:
+                  completion.patch?.tokenId ??
+                  completion.resolved?.tokenId ??
+                  completion.resolved?.token_id ??
+                  null,
+              }
+            : prev
+        );
+        return;
+      }
+
+      if (completion.status === "persisted_navigation_blocked") {
+        // Persistence committed — do not claim discard; block navigation already handled.
+        clearMintRecovery();
+        setMintStage(MINT_STAGE.CONFIRMED);
+        setIsMinting(false);
+        setIsVerifying(false);
+        setError(t.statusPersistedContextChanged);
+        setResolvedDebug((prev) =>
+          prev
+            ? {
+                ...prev,
+                resolveVerified: true,
+                persistenceCommitted: true,
+                navigationAuthorized: false,
+                resolvedTokenId:
+                  completion.patch?.tokenId ??
+                  completion.resolved?.tokenId ??
+                  completion.resolved?.token_id ??
+                  null,
+              }
+            : prev
+        );
+        return;
+      }
+
+      if (completion.status === "pending_verification" || completion.status === "invalid_anchor") {
+        storeMintRecovery(
+          createMintRecoveryRecord({
+            phase: MINT_RECOVERY_PHASE.CONFIRMED_PENDING_VERIFICATION,
+            requestOwner: owner,
+            anchor,
+            signerType,
+            buildOwner: build?.owner ?? owner,
+            successPath,
+            requireLiveOwner,
+          })
+        );
+        setMintStage(MINT_STAGE.PENDING_VERIFICATION);
+        setIsMinting(false);
+        setIsVerifying(false);
+        setError(t.errors.pendingVerification);
+        return;
+      }
+
+      if (completion.status === "stale" || completion.status === "aborted") {
+        setMintStage(MINT_STAGE.STALE);
+        setIsMinting(false);
+        setIsVerifying(false);
+        setError(t.errors.staleContext);
+        // Keep/upgrade recovery when we have initiating context — never silently discard.
+        const existing = mintRecoveryRef.current;
+        if (existing && mintRecoveryBlocksNewCreate(existing)) {
+          storeMintRecovery(
+            upgradeMintRecoveryToConfirmedPending(existing, { anchor }) ?? existing
+          );
+        } else if (owner) {
+          storeMintRecovery(
+            createMintRecoveryRecord({
+              phase: anchor
+                ? MINT_RECOVERY_PHASE.CONFIRMED_PENDING_VERIFICATION
+                : MINT_RECOVERY_PHASE.SUBMITTED_UNCONFIRMED,
+              requestOwner: owner,
+              anchor,
+              signerType,
+              buildOwner: build?.owner ?? owner,
+              successPath,
+              requireLiveOwner,
+            })
+          );
+        }
+        return;
+      }
+
+      setMintStage(MINT_STAGE.FAILED);
+      setIsMinting(false);
+      setIsVerifying(false);
+      setError(t.errors.verifyFailed);
+    },
+    [
+      clearMintRecovery,
+      storeMintRecovery,
+      t.errors.pendingVerification,
+      t.errors.staleContext,
+      t.errors.verifyFailed,
+      t.statusPersistedContextChanged,
+    ]
+  );
+
+  const runVerifiedOnboarding = useCallback(
+    async ({
+      anchor,
+      owner,
+      signerType,
+      build,
+      successPath,
+      signal,
+      isOperationFresh,
+      requireLiveOwner = true,
+    }) => {
+      const completion = await completeMintOnboardingAfterConfirmation({
+        anchor,
+        owner,
+        buildOwner: build?.owner ?? owner,
+        signerType,
+        commitVerifiedWalletIdentity,
+        navigateOnSuccess: () => navigate(successPath),
+        resolveIdentity,
+        signal,
+        isOperationFresh,
+        sleep,
+      });
+      applyCompletionResult(completion, {
+        anchor,
+        owner,
+        signerType,
+        successPath,
+        build,
+        requireLiveOwner,
+      });
+      return completion;
+    },
+    [applyCompletionResult, navigate, commitVerifiedWalletIdentity]
+  );
+
+  const markSubmittedRecovery = useCallback(
+    ({
+      owner,
+      anchor,
+      submittedHash,
+      signerType,
+      buildOwner,
+      successPath,
+      requireLiveOwner,
+      requestOidcAuthenticated,
+      phase = MINT_RECOVERY_PHASE.SUBMITTED_UNCONFIRMED,
+    }) => {
+      const record = createMintRecoveryRecord({
+        phase,
+        requestOwner: owner,
+        anchor,
+        submittedHash,
+        signerType,
+        buildOwner,
+        successPath,
+        requireLiveOwner,
+        requestOidcAuthenticated,
+      });
+      if (record) storeMintRecovery(record);
+      return record;
+    },
+    [storeMintRecovery]
+  );
+
+  const handleResumeRecovery = async () => {
+    const recovery = mintRecoveryRef.current;
+    if (!recovery) return;
+
+    const decision = classifyMintRecoveryAction(recovery, liveRecoveryContext());
+    if (
+      decision.action !== "retry_verification" &&
+      decision.action !== "reconcile_submitted"
+    ) {
+      setError(
+        decision.action === "block_create_social_takeover"
+          ? t.statusSocialBlocksRecovery
+          : t.statusReconnectRecovery
+      );
+      setMintStage(MINT_STAGE.STALE);
+      return;
+    }
+
+    setError(null);
+    setIsVerifying(true);
+    const op = beginMintOperation(recovery.requestOwner);
+    if (!op.requestOwnerNorm) {
+      setIsVerifying(false);
+      setError(t.errors.verifyFailed);
+      return;
+    }
+
+    try {
+      const gate = evaluateMintFreshness({
+        signal: op.signal,
+        isOperationFresh: op.isOperationFresh,
+      });
+      if (gate !== "ok") {
+        setMintStage(MINT_STAGE.STALE);
+        setError(t.errors.staleContext);
+        return;
+      }
+
+      let anchor = recovery.anchor;
+      let phase = recovery.phase;
+
+      if (phase === MINT_RECOVERY_PHASE.SUBMITTED_UNCONFIRMED) {
+        // Reconcile inclusion without submitting a new UserOp.
+        if (recovery.submittedHash) {
+          let receipt = null;
+          try {
+            receipt = await getUserOpReceipt({
+              hash: recovery.submittedHash,
+              signal: op.signal,
+            });
+          } catch {
+            receipt = null;
+          }
+
+          {
+            const g = evaluateMintFreshness({
+              signal: op.signal,
+              isOperationFresh: op.isOperationFresh,
+            });
+            if (g !== "ok") {
+              setMintStage(MINT_STAGE.STALE);
+              setError(t.errors.staleContext);
+              return;
+            }
+          }
+
+          if (receipt && isReceiptFailure(receipt)) {
+            clearMintRecovery();
+            setMintStage(MINT_STAGE.FAILED);
+            setError(
+              receipt?.reason ??
+                receipt?.error ??
+                receipt?.result?.reason ??
+                "UserOp execution failed"
+            );
+            return;
+          }
+
+          if (receipt && isReceiptSuccess(receipt)) {
+            const receiptSa =
+              receipt?.smartAccount ??
+              receipt?.smartAccountAddress ??
+              recovery.anchor;
+            anchor = normalizeEvmAddress(receiptSa) ?? recovery.anchor;
+            const upgraded = upgradeMintRecoveryToConfirmedPending(recovery, {
+              anchor,
+            });
+            storeMintRecovery(upgraded);
+            phase = MINT_RECOVERY_PHASE.CONFIRMED_PENDING_VERIFICATION;
+          } else {
+            // Still unconfirmed — keep recovery, do not mint, do not claim minted.
+            setMintStage(MINT_STAGE.STALE);
+            setError(t.statusSubmittedRecovery);
+            return;
+          }
+        } else if (!anchor) {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.statusSubmittedRecovery);
+          return;
+        } else {
+          // Have counterfactual/build anchor but no receipt yet — verification-only attempt.
+          const upgraded = upgradeMintRecoveryToConfirmedPending(recovery, {
+            anchor,
+          });
+          storeMintRecovery(upgraded);
+          phase = MINT_RECOVERY_PHASE.CONFIRMED_PENDING_VERIFICATION;
+        }
+      }
+
+      if (!anchor) {
+        setMintStage(MINT_STAGE.PENDING_VERIFICATION);
+        setError(t.errors.pendingVerification);
+        return;
+      }
+
+      const successPath =
+        recovery.successPath ||
+        (lang === "gr" ? "/welcome-gr" : "/welcome");
+
+      await runVerifiedOnboarding({
+        anchor,
+        owner: recovery.requestOwner,
+        signerType: recovery.signerType,
+        build: { owner: recovery.buildOwner },
+        successPath,
+        signal: op.signal,
+        isOperationFresh: op.isOperationFresh,
+        requireLiveOwner: recovery.requireLiveOwner,
+      });
+      void phase;
+    } catch (err) {
+      console.error(err);
+      setMintStage(MINT_STAGE.PENDING_VERIFICATION);
+      setError(err?.message || t.errors.verifyFailed);
+    } finally {
+      setIsVerifying(false);
+    }
+  };
 
   const handleCreateProfile = async () => {
+    // Blind duplicate Create is blocked while in-session recovery is active.
+    const existingDecision = classifyMintRecoveryAction(
+      mintRecoveryRef.current,
+      liveRecoveryContext()
+    );
+    if (existingDecision.blocksNewCreate) {
+      setError(t.errors.duplicateCreateBlocked);
+      setMintStage(MINT_STAGE.STALE);
+      return;
+    }
+
+    let submittedForOwner = null;
     try {
       setError(null);
       setResolvedDebug(null);
@@ -421,7 +847,36 @@ export default function MintIdentity({ lang = "en" }) {
         lang,
       });
 
+      const op = beginMintOperation(owner);
+      if (!op.requestOwnerNorm) {
+        throw new Error(t.errors.generic);
+      }
+
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.errors.staleContext);
+          return;
+        }
+      }
+
       const build = await buildUserOp({ owner });
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.errors.staleContext);
+          return;
+        }
+      }
+
       const userOp = build?.userOp;
       const userOpHash = build?.userOpHash;
       const hasMintUserOp =
@@ -444,6 +899,9 @@ export default function MintIdentity({ lang = "en" }) {
         deployed: build?.deployed ?? build?.isDeployed ?? null,
       });
 
+      const welcomePath = lang === "gr" ? "/welcome-gr" : "/welcome";
+      const dash = lang === "gr" ? "/dashboard-gr" : "/dashboard";
+
       // Skip submit only when there is nothing to sign. If the API sets
       // alreadyMinted but still returns a UserOp, we must run the chain flow.
       if (build?.alreadyMinted === true && !hasMintUserOp) {
@@ -456,85 +914,17 @@ export default function MintIdentity({ lang = "en" }) {
           redirectToJoin();
           throw new Error(t.errors.verifyFailed);
         }
-        // IMPORTANT:
-        // During mint flow, identity may not yet be fully indexed/resolvable by smartAccount alone.
-        // Backend requires owner to resolve identity context.
-        // Owner MUST NOT be used outside mint flow (Dashboard, Labs, etc).
-        const resolved = await resolveIdentityAfterMintWithRetry(anchor, owner);
 
-        let effectiveResolved = resolved;
-
-        if (!effectiveResolved || effectiveResolved.fallback) {
-          if (import.meta.env.DEV) {
-            // eslint-disable-next-line no-console -- dev-only fallback hint
-            console.warn("Using synthetic resolve fallback", { anchor, resolved });
-          }
-
-          effectiveResolved = {
-            identityAddress: anchor,
-            smartAccount: anchor,
-            alreadyMinted: true,
-            tokenId: build?.tokenId ?? build?.token_id ?? null,
-            version: build?.version ?? "aa",
-          };
-        }
-
-        let smartAccountResolved = pickSmartAccount(effectiveResolved);
-        if (!smartAccountResolved) {
-          smartAccountResolved = anchor;
-          if (import.meta.env.DEV) {
-            // eslint-disable-next-line no-console -- dev-only fallback hint
-            console.warn("Using fallback smartAccount (resolve incomplete)", {
-              anchor,
-              effectiveResolved,
-            });
-          }
-        }
-
-        let resolvedTokenId =
-          effectiveResolved?.tokenId ?? effectiveResolved?.token_id ?? null;
-        if (resolvedTokenId == null && (build?.tokenId != null || build?.token_id != null)) {
-          resolvedTokenId = build.tokenId ?? build.token_id;
-          if (import.meta.env.DEV) {
-            // eslint-disable-next-line no-console -- dev-only fallback hint
-            console.warn("Using fallback tokenId from build", {
-              buildTokenId: build.tokenId ?? build.token_id,
-              effectiveResolved,
-            });
-          }
-        }
-        setResolvedDebug((prev) =>
-          prev
-            ? {
-                ...prev,
-                resolveVerified: true,
-                resolvedTokenId,
-              }
-            : prev
-        );
-        setIdentity({
-          owner: checksumOwnerForIdentity(build.owner ?? owner),
-          smartAccount: smartAccountResolved,
-          hasIdentity: true,
-          version: effectiveResolved?.version ?? "aa",
-          tokenId: resolvedTokenId,
-          alreadyMinted: true,
+        await runVerifiedOnboarding({
+          anchor,
+          owner,
           signerType,
+          build,
+          successPath: dash,
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+          requireLiveOwner: op.startedWithLiveWallet,
         });
-        setMintStage(MINT_STAGE.CONFIRMED);
-        setIsMinting(false);
-        const dash = lang === "gr" ? "/dashboard-gr" : "/dashboard";
-        await new Promise((r) => setTimeout(r, 50));
-        navigate(dash);
-        if (anchor) {
-          setTimeout(() => {
-            void resolveIdentity({
-              address: anchor,
-              owner,
-              includeOwnerWithAddress: true,
-            });
-          }, 2000);
-        }
         return;
       }
 
@@ -542,7 +932,31 @@ export default function MintIdentity({ lang = "en" }) {
         throw new Error(build?.error || "Missing userOp or userOpHash from build");
       }
 
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.errors.staleContext);
+          return;
+        }
+      }
+
       const signature = await messageSigner.signMessage(ethers.getBytes(userOpHash));
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.errors.staleContext);
+          return;
+        }
+      }
+
       const signedUserOp = { ...userOp, signature };
 
       const submitted = await submitUserOp({ userOp: signedUserOp });
@@ -551,6 +965,33 @@ export default function MintIdentity({ lang = "en" }) {
         submitted?.hash ??
         submitted?.userOpHashSubmitted ??
         userOpHash;
+      const buildAnchor = normalizeEvmAddress(pickSmartAccount(build));
+
+      // H1: capture recovery immediately after submit — before any later stale exit.
+      submittedForOwner = markSubmittedRecovery({
+        owner,
+        anchor: buildAnchor,
+        submittedHash,
+        signerType,
+        buildOwner: build?.owner ?? owner,
+        successPath: welcomePath,
+        requireLiveOwner: op.startedWithLiveWallet,
+        requestOidcAuthenticated: Boolean(isOidcAuthenticated),
+        phase: MINT_RECOVERY_PHASE.SUBMITTED_UNCONFIRMED,
+      });
+
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          setMintStage(MINT_STAGE.STALE);
+          setError(t.errors.staleContext);
+          return;
+        }
+      }
+
       setMintStage(MINT_STAGE.WAITING_INCLUSION);
       setResolvedDebug((prev) =>
         prev
@@ -569,7 +1010,24 @@ export default function MintIdentity({ lang = "en" }) {
       const timeoutMs = 180_000;
       let longWaitShown = false;
 
+      const staleExitKeepRecovery = () => {
+        setMintStage(MINT_STAGE.STALE);
+        setError(t.errors.staleContext);
+        if (submittedForOwner) storeMintRecovery(submittedForOwner);
+      };
+
       while (Date.now() - started < timeoutMs) {
+        {
+          const gate = evaluateMintFreshness({
+            signal: op.signal,
+            isOperationFresh: op.isOperationFresh,
+          });
+          if (gate !== "ok") {
+            staleExitKeepRecovery();
+            return;
+          }
+        }
+
         if (Date.now() - started > 30000 && !longWaitShown) {
           longWaitShown = true;
           setLongWait(true);
@@ -593,26 +1051,32 @@ export default function MintIdentity({ lang = "en" }) {
           lastReceipt = polled;
         }
 
-        setResolvedDebug((prev) =>
-          prev
-            ? {
-                ...prev,
-                lastReceiptCheckAt: new Date().toISOString(),
-              }
-            : prev
-        );
+        if (op.isOperationFresh()) {
+          setResolvedDebug((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  lastReceiptCheckAt: new Date().toISOString(),
+                }
+              : prev
+          );
+        }
 
         if (!lastReceipt) {
-          setMintStage(MINT_STAGE.WAITING_INCLUSION);
-          await new Promise(r => setTimeout(r, 2000));
+          if (op.isOperationFresh()) {
+            setMintStage(MINT_STAGE.WAITING_INCLUSION);
+          }
+          await sleep(2000);
           continue;
         }
 
         const receipt = lastReceipt;
-        setMintStage(MINT_STAGE.WAITING_INCLUSION);
+        if (op.isOperationFresh()) {
+          setMintStage(MINT_STAGE.WAITING_INCLUSION);
+        }
 
         const txHash = pickReceiptTxHash(receipt);
-        if (txHash) {
+        if (txHash && op.isOperationFresh()) {
           setResolvedDebug((prev) =>
             prev
               ? {
@@ -626,12 +1090,15 @@ export default function MintIdentity({ lang = "en" }) {
 
         if (isReceiptSuccess(receipt)) {
           didSucceed = true;
-          setMintStage(MINT_STAGE.CONFIRMED);
-          setIsMinting(false);
+          if (op.isOperationFresh()) {
+            setMintStage(MINT_STAGE.CONFIRMED);
+          }
           break;
         }
 
         if (isReceiptFailure(receipt)) {
+          clearMintRecovery();
+          submittedForOwner = null;
           setMintStage(MINT_STAGE.FAILED);
           const reason =
             receipt?.reason ??
@@ -646,10 +1113,25 @@ export default function MintIdentity({ lang = "en" }) {
         delay = Math.min(Math.round(delay * 1.5), 4000);
       }
 
+      {
+        const gate = evaluateMintFreshness({
+          signal: op.signal,
+          isOperationFresh: op.isOperationFresh,
+        });
+        if (gate !== "ok") {
+          staleExitKeepRecovery();
+          return;
+        }
+      }
+
       if (!didSucceed) {
-        setMintStage(MINT_STAGE.FAILED);
+        // Inclusion timeout: keep submitted recovery — do not claim failure of mint definitively
+        // beyond local poll timeout; user can reconcile later. Still block blind Create.
+        setMintStage(MINT_STAGE.STALE);
+        setError(t.statusSubmittedRecovery);
+        if (submittedForOwner) storeMintRecovery(submittedForOwner);
         setIsMinting(false);
-        throw new Error("Timed out waiting for receipt");
+        return;
       }
 
       const smartAccount =
@@ -665,86 +1147,53 @@ export default function MintIdentity({ lang = "en" }) {
           // eslint-disable-next-line no-console -- dev-only guard
           console.warn("Skipping resolve — no smartAccount");
         }
+        if (submittedForOwner) {
+          storeMintRecovery(
+            upgradeMintRecoveryToConfirmedPending(submittedForOwner, {
+              anchor: buildAnchor,
+            }) ?? submittedForOwner
+          );
+        }
         redirectToJoin();
         throw new Error(t.errors.generic);
       }
-      // IMPORTANT:
-      // During mint flow, identity may not yet be fully indexed/resolvable by smartAccount alone.
-      // Backend requires owner to resolve identity context.
-      // Owner MUST NOT be used outside mint flow (Dashboard, Labs, etc).
-      const resolved = await resolveIdentityAfterMintWithRetry(anchor, owner);
 
-      let effectiveResolved = resolved;
+      storeMintRecovery(
+        upgradeMintRecoveryToConfirmedPending(submittedForOwner || mintRecoveryRef.current, {
+          anchor,
+        })
+      );
 
-      if (!effectiveResolved || effectiveResolved.fallback) {
-        if (import.meta.env.DEV) {
-          // eslint-disable-next-line no-console -- dev-only fallback hint
-          console.warn("Using synthetic resolve fallback", { anchor, resolved });
-        }
-
-        effectiveResolved = {
-          identityAddress: anchor,
-          smartAccount: anchor,
-          alreadyMinted: true,
-          tokenId: build?.tokenId ?? build?.token_id ?? null,
-          version: build?.version ?? "aa",
-        };
-      }
-
-      let smartAccountResolved = pickSmartAccount(effectiveResolved);
-      if (!smartAccountResolved) {
-        smartAccountResolved = anchor;
-        if (import.meta.env.DEV) {
-          // eslint-disable-next-line no-console -- dev-only fallback hint
-          console.warn("Using fallback smartAccount (resolve incomplete)", {
-            anchor,
-            effectiveResolved,
-          });
-        }
-      }
-
-      let resolvedTokenId =
-        effectiveResolved?.tokenId ?? effectiveResolved?.token_id ?? null;
-      if (resolvedTokenId == null && (build?.tokenId != null || build?.token_id != null)) {
-        resolvedTokenId = build.tokenId ?? build.token_id;
-        if (import.meta.env.DEV) {
-          // eslint-disable-next-line no-console -- dev-only fallback hint
-          console.warn("Using fallback tokenId from build", {
-            buildTokenId: build.tokenId ?? build.token_id,
-            effectiveResolved,
-          });
-        }
-      }
-      setIdentity({
-        owner: checksumOwnerForIdentity(build.owner ?? owner),
-        smartAccount: smartAccountResolved,
-        hasIdentity: true,
-        version: effectiveResolved?.version ?? "aa",
-        tokenId: resolvedTokenId,
-        alreadyMinted: true,
+      await runVerifiedOnboarding({
+        anchor,
+        owner,
         signerType,
+        build,
+        successPath: welcomePath,
+        signal: op.signal,
+        isOperationFresh: op.isOperationFresh,
+        requireLiveOwner: op.startedWithLiveWallet,
       });
-
-      setMintStage(MINT_STAGE.CONFIRMED);
-      setIsMinting(false);
-
-      const welcomePath = lang === "gr" ? "/welcome-gr" : "/welcome";
-      await new Promise((r) => setTimeout(r, 50));
-      navigate(welcomePath);
-      if (anchor) {
-        setTimeout(() => {
-          void resolveIdentity({
-            address: anchor,
-            owner,
-            includeOwnerWithAddress: true,
-          });
-        }, 2000);
-      }
     } catch (err) {
       console.error(err);
       setLongWait(false);
-      setMintStage(MINT_STAGE.FAILED);
-      setError(err?.message || t.errors.generic);
+      // Definitive local failure only clears recovery when we never submitted,
+      // or receipt failure already cleared it. Keep submitted recovery otherwise.
+      if (submittedForOwner && mintRecoveryBlocksNewCreate(mintRecoveryRef.current)) {
+        setMintStage(MINT_STAGE.STALE);
+        setError(err?.message || t.errors.staleContext);
+      } else if (!submittedForOwner) {
+        clearMintRecovery();
+        setMintStage(MINT_STAGE.FAILED);
+        setError(err?.message || t.errors.generic);
+      } else {
+        setMintStage((prev) =>
+          prev === MINT_STAGE.STALE || prev === MINT_STAGE.PENDING_VERIFICATION
+            ? prev
+            : MINT_STAGE.FAILED
+        );
+        setError(err?.message || t.errors.generic);
+      }
       setIsMinting(false);
     } finally {
       setIsMinting(false);
@@ -857,21 +1306,74 @@ animate-[pulse_4s_ease-in-out_infinite]"
           </div>
 
           <div className="mt-10 flex flex-col items-center">
-            <button
-              onClick={handleCreateProfile}
-              disabled={isMinting}
-              className={`px-6 py-3 rounded-xl
+            {recoveryAction.action === "retry_verification" ||
+            recoveryAction.action === "reconcile_submitted" ? (
+              <button
+                type="button"
+                onClick={() => void handleResumeRecovery()}
+                disabled={isVerifying || isMinting}
+                className={`px-6 py-3 rounded-xl
 bg-gradient-to-r from-[#8A57FF] via-[#4ACBFF] to-[#FF67D2]
 text-white font-semibold shadow-lg shadow-[#8A57FF]/30 tracking-wide
 transition-all duration-300
-${isMinting ? "opacity-50 cursor-not-allowed" : "hover:opacity-90 hover:scale-[1.02]"}`}
-            >
-              {isMinting
-                ? t.buttonBusy
-                : alreadyMintedPreview === true
-                  ? t.buttonGoDashboard
-                  : t.buttonIdle}
-            </button>
+${isVerifying || isMinting ? "opacity-50 cursor-not-allowed" : "hover:opacity-90 hover:scale-[1.02]"}`}
+              >
+                {isVerifying
+                  ? t.buttonBusy
+                  : recoveryAction.action === "reconcile_submitted"
+                    ? t.buttonResumeSubmitted
+                    : t.buttonRetryVerify}
+              </button>
+            ) : recoveryAction.blocksNewCreate ? (
+              <button
+                type="button"
+                disabled
+                className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#8A57FF] via-[#4ACBFF] to-[#FF67D2] text-white font-semibold shadow-lg shadow-[#8A57FF]/30 tracking-wide opacity-50 cursor-not-allowed"
+              >
+                {t.buttonIdle}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleCreateProfile()}
+                disabled={isMinting || isVerifying}
+                className={`px-6 py-3 rounded-xl
+bg-gradient-to-r from-[#8A57FF] via-[#4ACBFF] to-[#FF67D2]
+text-white font-semibold shadow-lg shadow-[#8A57FF]/30 tracking-wide
+transition-all duration-300
+${isMinting || isVerifying ? "opacity-50 cursor-not-allowed" : "hover:opacity-90 hover:scale-[1.02]"}`}
+              >
+                {isMinting
+                  ? t.buttonBusy
+                  : alreadyMintedPreview === true
+                    ? t.buttonGoDashboard
+                    : t.buttonIdle}
+              </button>
+            )}
+
+            {mintStage === MINT_STAGE.PENDING_VERIFICATION ? (
+              <p className="mt-4 text-sm text-slate-600 dark:text-white/80 max-w-md">
+                {t.statusPendingVerification}
+              </p>
+            ) : null}
+
+            {recoveryAction.action === "reconcile_submitted" ? (
+              <p className="mt-4 text-sm text-slate-600 dark:text-white/80 max-w-md">
+                {t.statusSubmittedRecovery}
+              </p>
+            ) : null}
+
+            {recoveryAction.action === "reconnect_required" ? (
+              <p className="mt-4 text-sm text-slate-600 dark:text-white/80 max-w-md">
+                {t.statusReconnectRecovery}
+              </p>
+            ) : null}
+
+            {recoveryAction.action === "block_create_social_takeover" ? (
+              <p className="mt-4 text-sm text-slate-600 dark:text-white/80 max-w-md">
+                {t.statusSocialBlocksRecovery}
+              </p>
+            ) : null}
 
             {error && <p className="mt-4 text-red-400 text-sm max-w-md">{error}</p>}
           </div>
@@ -944,13 +1446,23 @@ backdrop-blur-lg bg-black/40 animate-fadeIn"
           <div className="mt-6 flex items-center gap-3 text-sm text-white/90">
             {[
               { id: MINT_STAGE.WAITING_INCLUSION, label: stageLabels.waiting },
-              { id: MINT_STAGE.CONFIRMED, label: stageLabels.confirmed },
+              {
+                id: MINT_STAGE.CONFIRMED,
+                label:
+                  mintStage === MINT_STAGE.PENDING_VERIFICATION
+                    ? stageLabels.pending
+                    : stageLabels.confirmed,
+              },
             ].map((step, index) => {
               const isCompleted =
                 (step.id === MINT_STAGE.WAITING_INCLUSION &&
-                  mintStage === MINT_STAGE.CONFIRMED) ||
+                  (mintStage === MINT_STAGE.CONFIRMED ||
+                    mintStage === MINT_STAGE.PENDING_VERIFICATION)) ||
                 (step.id === MINT_STAGE.CONFIRMED && mintStage === MINT_STAGE.CONFIRMED);
-              const isActive = mintStage === step.id;
+              const isActive =
+                mintStage === step.id ||
+                (step.id === MINT_STAGE.CONFIRMED &&
+                  mintStage === MINT_STAGE.PENDING_VERIFICATION);
 
               return (
                 <div key={step.id} className="flex items-center gap-3">

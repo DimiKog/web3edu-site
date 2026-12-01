@@ -3,6 +3,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { ethers } from "ethers";
@@ -19,6 +20,10 @@ import {
   BLANK_WALLET_IDENTITY,
   decideConnectedWalletIdentityTransition,
 } from "../utils/connectedWalletIdentityTransition.js";
+import {
+  commitVerifiedWalletIdentitySnapshot,
+  identitySnapshotMatchesCommit,
+} from "../utils/verifiedWalletIdentityCommit.js";
 import { useSocialIdentity } from "./SocialIdentityContext.jsx";
 import {
   getSocialIdentityAaAddress,
@@ -42,6 +47,11 @@ export function IdentityProvider({ children }) {
   const [walletSurfaceTick, setWalletSurfaceTick] = useState(0);
   /** False until after first layout — avoids redirects / resolve before persisted identity is committed to UI. */
   const [identityHydrated, setIdentityHydrated] = useState(false);
+  /**
+   * Monotonic write epoch: commit / clear / disconnect bump this so deferred
+   * setIdentity updaters cannot overwrite a newer durable snapshot.
+   */
+  const identityWriteEpochRef = useRef(0);
   /** After full disconnect, skip auto-creating an ephemeral owner key until wallet or identity is restored. */
   // Removed ephemeralOwnerSuppressed state as per instructions
 
@@ -106,7 +116,11 @@ export function IdentityProvider({ children }) {
 
     const connected = readConnectedEoaAddress();
     if (connected) {
+      const epochAtSchedule = identityWriteEpochRef.current;
       setIdentityState((prev) => {
+        if (identityWriteEpochRef.current !== epochAtSchedule) {
+          return prev && typeof prev === "object" ? prev : BLANK_IDENTITY;
+        }
         const transition = decideConnectedWalletIdentityTransition({
           isOidcAuthenticated: false,
           connectedEoa: connected,
@@ -137,7 +151,11 @@ export function IdentityProvider({ children }) {
   // Removed useEffect related to ephemeralOwnerSuppressed as per instructions
 
   const setIdentity = useCallback((next) => {
+    const epochAtSchedule = identityWriteEpochRef.current;
     setIdentityState((prev) => {
+      if (identityWriteEpochRef.current !== epochAtSchedule) {
+        return prev && typeof prev === "object" ? prev : BLANK_IDENTITY;
+      }
       const base = prev && typeof prev === "object" ? prev : BLANK_IDENTITY;
       const patch = next && typeof next === "object" ? next : {};
       const merged = { ...base, ...patch };
@@ -145,6 +163,103 @@ export function IdentityProvider({ children }) {
       return merged;
     });
   }, []);
+
+  /**
+   * Explicit verified wallet-AA commit for mint onboarding.
+   * Persists synchronously via replace (not setIdentity merge), then mirrors React state.
+   * Side effects are outside the useState updater.
+   *
+   * @param {object} patch
+   * @param {{ signal?: AbortSignal, isOperationFresh?: () => boolean }} [opts]
+   */
+  const commitVerifiedWalletIdentity = useCallback((patch, { signal, isOperationFresh } = {}) => {
+    if (signal?.aborted) {
+      return {
+        committed: false,
+        acknowledgement: "aborted",
+        snapshot: null,
+        stored: null,
+      };
+    }
+    if (typeof isOperationFresh === "function" && !isOperationFresh()) {
+      return {
+        committed: false,
+        acknowledgement: "stale",
+        snapshot: null,
+        stored: null,
+      };
+    }
+
+    /** Social/OIDC canonical AA must not receive a wallet mint commit into local identity. */
+    const socialAa = normalizeEvmAddress(getSocialIdentityAaAddress(socialIdentity));
+    if (isOidcAuthenticated && socialAa) {
+      return {
+        committed: false,
+        acknowledgement: "social_canonical",
+        snapshot: null,
+        stored: null,
+      };
+    }
+
+    const epoch = ++identityWriteEpochRef.current;
+    const result = commitVerifiedWalletIdentitySnapshot(patch);
+
+    if (!result.committed) {
+      return result;
+    }
+
+    if (identityWriteEpochRef.current !== epoch) {
+      return {
+        committed: false,
+        acknowledgement: "superseded",
+        snapshot: result.snapshot,
+        stored: loadIdentityState(),
+      };
+    }
+
+    if (typeof isOperationFresh === "function" && !isOperationFresh()) {
+      // Durable write already happened for the initiating owner; React still mirrors
+      // the commit when this epoch is current. Caller must not navigate.
+      setIdentityState((prev) => {
+        if (identityWriteEpochRef.current !== epoch) {
+          return prev && typeof prev === "object" ? prev : BLANK_IDENTITY;
+        }
+        return { ...result.snapshot };
+      });
+      return {
+        ...result,
+        contextStaleAfterCommit: true,
+      };
+    }
+
+    setIdentityState((prev) => {
+      if (identityWriteEpochRef.current !== epoch) {
+        return prev && typeof prev === "object" ? prev : BLANK_IDENTITY;
+      }
+      return { ...result.snapshot };
+    });
+
+    if (identityWriteEpochRef.current !== epoch) {
+      return {
+        committed: false,
+        acknowledgement: "superseded",
+        snapshot: result.snapshot,
+        stored: loadIdentityState(),
+      };
+    }
+
+    const storedAfter = loadIdentityState();
+    if (!identitySnapshotMatchesCommit(result.snapshot, storedAfter)) {
+      return {
+        committed: false,
+        acknowledgement: "superseded",
+        snapshot: result.snapshot,
+        stored: storedAfter,
+      };
+    }
+
+    return result;
+  }, [isOidcAuthenticated, socialIdentity]);
 
   /**
    * Stale `identity.owner` from an old wallet session must not ride along with OIDC social
@@ -176,11 +291,13 @@ export function IdentityProvider({ children }) {
   }, [isOidcAuthenticated, socialIdentity, identity?.owner, setIdentity]);
 
   const clearIdentity = useCallback(() => {
+    identityWriteEpochRef.current += 1;
     clearIdentityState();
     setIdentityState({ ...BLANK_IDENTITY });
   }, []);
 
   const disconnectIdentity = useCallback(() => {
+    identityWriteEpochRef.current += 1;
     // Clear all AA-related storage (explicit logout)
     clearAaDisconnectLocalStorage();
 
@@ -296,6 +413,7 @@ export function IdentityProvider({ children }) {
       isIdentityReady,
       identityHydrated,
       setIdentity,
+      commitVerifiedWalletIdentity,
       clearIdentity,
       disconnectIdentity,
       refreshIdentity,
@@ -310,6 +428,7 @@ export function IdentityProvider({ children }) {
       isIdentityReady,
       identityHydrated,
       setIdentity,
+      commitVerifiedWalletIdentity,
       clearIdentity,
       disconnectIdentity,
       refreshIdentity,
