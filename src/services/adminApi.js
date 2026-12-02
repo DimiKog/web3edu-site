@@ -1,10 +1,7 @@
-const API_BASE =
-    import.meta.env.VITE_BACKEND_URL ||
-    import.meta.env.VITE_API_URL ||
-    "https://web3edu-api.dimikog.org";
+import { getWeb3eduBackendUrl } from "../lib/web3eduBackend.js";
 
 export function getAdminApiBase() {
-    return API_BASE;
+    return getWeb3eduBackendUrl();
 }
 
 function adminAuthHeaders(idToken) {
@@ -18,7 +15,7 @@ function adminAuthHeaders(idToken) {
 }
 
 async function adminGet(path, idToken) {
-    const res = await fetch(`${API_BASE}${path}`, {
+    const res = await fetch(`${getAdminApiBase()}${path}`, {
         method: "GET",
         headers: adminAuthHeaders(idToken),
     });

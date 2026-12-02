@@ -2,9 +2,16 @@ import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import viteCompression from "vite-plugin-compression";
 import { visualizer } from "rollup-plugin-visualizer";
+import {
+  DEFAULT_DEV_PROXY_TARGET,
+  assertSafeDevProxyTarget,
+  assertSafeLocalBackendBase,
+  assertSafeProductionBackendBase,
+  resolveApiIsolationKind,
+} from "./src/lib/localApiIsolation.js";
+import { createLocalApiProxyHandlers } from "./src/lib/localApiProxy.js";
 
 const shouldAnalyze = process.env.ANALYZE === "true";
-const DEFAULT_DEV_PROXY_TARGET = "http://localhost:8092";
 
 /**
  * Inject a preload for the public Hero LIGHT logo (static asset under public/).
@@ -53,17 +60,48 @@ const getPackageName = (id) => {
   return segments[0];
 };
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode, isPreview }) => {
   // loadEnv reads .env / .env.local / .env.[mode] / .env.[mode].local into a plain object.
   // Prefix '' is required so non-VITE_ keys like DEV_PROXY_TARGET are included (Vite does not
   // put those on process.env during config evaluation by default).
   const env = loadEnv(mode, process.cwd(), "");
+
+  // Isolation follows Vite execution context, not mode-name alone:
+  // any `vite`/`vite dev` serve (including `--mode production`) is local;
+  // `vite build` and `vite preview` use production rules.
+  const isolationKind = resolveApiIsolationKind({
+    COMMAND: command,
+    IS_PREVIEW: isPreview === true,
+    MODE: mode,
+  });
+  const localMode = isolationKind === "local";
+
   const configuredProxyTarget =
     typeof env.DEV_PROXY_TARGET === "string" ? env.DEV_PROXY_TARGET.trim() : "";
-  const devProxyTarget = configuredProxyTarget || DEFAULT_DEV_PROXY_TARGET;
+  const configuredBackendUrl =
+    typeof env.VITE_BACKEND_URL === "string" ? env.VITE_BACKEND_URL.trim() : "";
+
+  let devProxyTarget = configuredProxyTarget || DEFAULT_DEV_PROXY_TARGET;
+  if (localMode) {
+    devProxyTarget = assertSafeDevProxyTarget(devProxyTarget);
+    if (configuredBackendUrl) {
+      assertSafeLocalBackendBase(configuredBackendUrl);
+    }
+  } else if (configuredBackendUrl) {
+    assertSafeProductionBackendBase(configuredBackendUrl);
+  }
+
+  const proxyHandlers = createLocalApiProxyHandlers({
+    apiBase: configuredBackendUrl || "/api",
+    proxyTarget: devProxyTarget,
+  });
 
   return {
   base: "/",
+  // Keep build-time isolation kind aligned with runtime resolver inputs.
+  define: {
+    "import.meta.env.VITE_API_ISOLATION_KIND": JSON.stringify(isolationKind),
+  },
   plugins: [
     react(),
     preloadHeroLightLogo(),
@@ -150,9 +188,15 @@ export default defineConfig(({ mode }) => {
       "/api": {
         target: devProxyTarget,
         changeOrigin: true,
-        // false keeps HTTP :8092 working and still allows HTTPS production targets.
+        // Local isolation uses loopback HTTP; secure:false keeps :8092 working.
         secure: false,
-        rewrite: (path) => path.replace(/^\/api/, "")
+        followRedirects: proxyHandlers.followRedirects,
+        selfHandleResponse: proxyHandlers.selfHandleResponse,
+        rewrite: (path) => path.replace(/^\/api/, ""),
+        configure: (proxy) => {
+          proxy.on("error", proxyHandlers.onError);
+          proxy.on("proxyRes", proxyHandlers.onProxyRes);
+        },
       }
     }
   },

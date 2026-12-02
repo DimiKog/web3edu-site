@@ -1,6 +1,7 @@
 import React from "react";
 import ProjectLabTemplate from "./ProjectLabTemplate";
 import poeLogo from "../../assets/labs/poe_logo.webp";
+import { getWeb3eduBackendUrl } from "../../lib/web3eduBackend.js";
 
 const PoELabGR = () => {
     return (
@@ -39,7 +40,7 @@ blockchain αποστολές, και θα αφήσεις ένα επαληθε�
                 href: "https://dimikog.github.io/proof-of-escape/",
             }}
             completionType="onchain"
-            verifyEndpoint="https://web3edu-api.dimikog.org/projects/poe/status"
+            verifyEndpoint={`${getWeb3eduBackendUrl()}/projects/poe/status`}
         />
     );
 };

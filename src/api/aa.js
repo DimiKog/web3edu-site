@@ -1,9 +1,8 @@
 import { normalizeEvmAddress } from "../utils/evmAddress.js";
-
-const DEFAULT_BACKEND = "https://web3edu-api.dimikog.org";
+import { getWeb3eduBackendUrl } from "../lib/web3eduBackend.js";
 
 function getBackendBaseUrl() {
-  return (import.meta.env.VITE_BACKEND_URL ?? DEFAULT_BACKEND).replace(/\/$/, "");
+  return getWeb3eduBackendUrl();
 }
 
 function isAbortError(e) {

@@ -12,7 +12,10 @@ import {
     getSocialIdentityWalletAddress,
 } from "../../utils/socialIdentityPayload.js";
 import { readConnectedEoaAddress } from "../../utils/aaIdentity.js";
-import { buildResolveOwner } from "../../lib/web3eduBackend.js";
+import {
+    buildResolveOwner,
+    getWeb3eduBackendUrl,
+} from "../../lib/web3eduBackend.js";
 import { fetchProjectsPoeStatus } from "../../utils/labWriteApi.js";
 
 /**
@@ -283,7 +286,7 @@ const ProjectLabTemplate = ({
                     labType="project"
                     language={language}
                     onSubmit={async (feedback) => {
-                        const res = await fetch("https://web3edu-api.dimikog.org/feedback", {
+                        const res = await fetch(`${getWeb3eduBackendUrl()}/feedback`, {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify(feedback),
