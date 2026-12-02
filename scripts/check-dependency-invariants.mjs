@@ -2,8 +2,9 @@
 /**
  * Dependency resolution invariants for Web3Edu frontend.
  *
- * - Reject installed `ws` versions affected by known advisories (GHSA-96hv-2xvq-fx4p /
- *   GHSA-58qx-3vcg-4xpx family): ws 7.x < 7.5.11 and ws 8.x < 8.21.0.
+ * - Reject installed `ws` versions affected by known advisories, including
+ *   GHSA-37g9-w4hg-h9qr (and prior GHSA-96hv-2xvq-fx4p / GHSA-58qx-3vcg-4xpx family):
+ *   ws 7.x < 7.5.14 and ws 8.x < 8.23.0.
  * - Require separate override policies for ws@7 and ws@8 (values may change; keys must exist).
  * - Require wagmi major 2 and RainbowKit major 2 with satisfied peer ranges.
  *
@@ -40,8 +41,8 @@ function isVulnerableWs(version) {
   const v = parseVersion(version);
   if (!v) return true;
   const [major] = v;
-  if (major === 7) return cmp(v, [7, 5, 11]) < 0;
-  if (major === 8) return cmp(v, [8, 21, 0]) < 0;
+  if (major === 7) return cmp(v, [7, 5, 14]) < 0;
+  if (major === 8) return cmp(v, [8, 23, 0]) < 0;
   // Prior advisory families on older majors.
   if (major === 5) return cmp(v, [5, 2, 5]) < 0;
   if (major === 6) return cmp(v, [6, 2, 4]) < 0;
