@@ -1,15 +1,45 @@
 /**
  * Web3Edu API base URL and URL builders for AA-aware identity (smart account + owner EOA).
+ *
+ * Local/dev/e2e resolution is fail-closed via {@link resolveWeb3eduBackendUrl}
+ * (IC-05A): never falls back to the production Web3Edu API.
  */
 import { normalizeEvmAddress } from "../utils/evmAddress.js";
-
-const DEFAULT_WEB3EDU_API = "https://web3edu-api.dimikog.org";
+import {
+  PRODUCTION_WEB3EDU_API_ORIGIN,
+  resolveWeb3eduBackendUrl,
+} from "./localApiIsolation.js";
 
 export function getWeb3eduBackendUrl() {
-  const raw =
-    (typeof import.meta !== "undefined" && import.meta.env?.VITE_BACKEND_URL) ||
-    DEFAULT_WEB3EDU_API;
-  return String(raw).replace(/\/$/, "");
+  const env =
+    typeof import.meta !== "undefined" && import.meta.env
+      ? import.meta.env
+      : {};
+  const isolationKind = env.VITE_API_ISOLATION_KIND;
+  // vite.config.js injects VITE_API_ISOLATION_KIND from the same resolveApiIsolationKind
+  // used for build-time validation, so serve/build/preview agree with runtime.
+  if (isolationKind === "local") {
+    return resolveWeb3eduBackendUrl({
+      COMMAND: "serve",
+      IS_PREVIEW: false,
+      viteBackendUrl: env.VITE_BACKEND_URL,
+      productionDefault: PRODUCTION_WEB3EDU_API_ORIGIN,
+    });
+  }
+  if (isolationKind === "production") {
+    return resolveWeb3eduBackendUrl({
+      COMMAND: "build",
+      viteBackendUrl: env.VITE_BACKEND_URL,
+      productionDefault: PRODUCTION_WEB3EDU_API_ORIGIN,
+    });
+  }
+  return resolveWeb3eduBackendUrl({
+    MODE: env.MODE,
+    DEV: env.DEV,
+    PROD: env.PROD,
+    viteBackendUrl: env.VITE_BACKEND_URL,
+    productionDefault: PRODUCTION_WEB3EDU_API_ORIGIN,
+  });
 }
 
 /**
