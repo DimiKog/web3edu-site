@@ -43,6 +43,8 @@ function hasVerifyValueIncrease(initial, current) {
 
 function isCoding02VerifySuccess(result, data) {
     if (!result?.ok || !data) return false;
+    // Rejected auth / identity must never surface as a verified increment.
+    if (result.status === 401 || result.status === 403) return false;
     if (data.stateChangeVerified === true) return true;
     return hasVerifyValueIncrease(data.initialValue, getVerifyCurrentValue(data));
 }
@@ -52,6 +54,19 @@ function shouldShowCoding02VerifyFailure(result, data) {
     if (result?.ok === false) return true;
     if (data?.stateChangeVerified === false) return true;
     return false;
+}
+
+function isCoding02AuthError(result) {
+    const code = result?.data?.error;
+    if (
+        code === "missing_bearer_token" ||
+        code === "invalid_token" ||
+        code === "identity_not_ready" ||
+        code === "canonical_identity_required"
+    ) {
+        return true;
+    }
+    return result?.status === 401 || result?.status === 403;
 }
 
 const CONTENT = {
@@ -337,7 +352,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
     const lockedInitialValueRef = useRef(null);
 
     const loadSession = useCallback(async () => {
-        if (!progressWallet) {
+        if (!progressWallet || !identityArgs.idToken) {
             setSessionError(copy.walletRequired);
             setLab01Missing(false);
             return;
@@ -369,6 +384,9 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                     lockedInitialValueRef.current = String(result.data.initialValue);
                     setInitialValueFromBackend(String(result.data.initialValue));
                 }
+            } else if (isCoding02AuthError(result)) {
+                setLab01Missing(false);
+                setSessionError(copy.walletRequired);
             } else {
                 const message =
                     result.data?.message ||
@@ -449,7 +467,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
     };
 
     const handleVerifyIncrement = async () => {
-        if (!progressWallet) {
+        if (!progressWallet || !identityArgs.idToken) {
             setVerifyError(copy.walletRequired);
             return;
         }
@@ -477,6 +495,12 @@ export default function CodingLabInteraction2({ lang = "en" }) {
             if (isCoding02VerifySuccess(result, responseData)) {
                 setStateChangeVerified(true);
                 setVerifyError(null);
+                return;
+            }
+
+            if (isCoding02AuthError(result)) {
+                setStateChangeVerified(false);
+                setVerifyError(copy.walletRequired);
                 return;
             }
 
