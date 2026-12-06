@@ -2,6 +2,8 @@ import { getWeb3eduBackendUrl } from "../lib/web3eduBackend.js";
 import { normalizeEvmAddress } from "./evmAddress.js";
 import { warnIfIdentityNotInitialized } from "./identityReadiness.js";
 import {
+  IDENTITY_INPUT_SOCIAL_AA,
+  IDENTITY_INPUT_SOCIAL_RELATIONSHIP,
   getEducationalIdentityInput,
   getEffectiveLabsWalletIdentity,
 } from "./educationalIdentityInput.js";
@@ -494,7 +496,86 @@ export async function postCoding01AttributeDeployment({
 }
 
 /**
- * POST /labs/coding02/start-interaction — loads the learner's verified Counter from Coding Lab 01.
+ * SEC-CODING02-01 — prepare Coding02 write auth + compatibility body.
+ *
+ * Payload contract (compatible with production da9f7e4 and corrected 4236584):
+ * - Authorization: Bearer <Keycloak idToken> (mandatory; no network without it)
+ * - wallet: established canonical learner address only (social AA, or social
+ *   owner / linked wallet when AA is not yet usable)
+ * - owner: intentionally omitted — getEffectiveLabsWalletIdentity may attach an
+ *   unrelated connected EOA, which the corrected backend rejects as a
+ *   non-canonical assertion. Production da9f7e4 parses owner but does not use it.
+ * - txHash: optional evidence metadata on verify only
+ *
+ * Destination authority on the corrected backend is the Keycloak subject.
+ * ``wallet`` remains for da9f7e4 destination resolution and as an optional
+ * alias assertion on 4236584.
+ *
+ * @returns {{ token: string, base: string, payload: object } | { error: object }}
+ */
+export function prepareCoding02WriteRequest({
+  apiBase,
+  idToken,
+  txHash,
+  ...identityArgs
+} = {}) {
+  const token = normalizeIdToken(idToken);
+  if (!token) {
+    return {
+      error: {
+        ok: false,
+        status: 0,
+        data: { error: "missing_bearer_token" },
+      },
+    };
+  }
+
+  const input = getEducationalIdentityInput(educationalIdentityFields(identityArgs));
+  if (input.deferred) {
+    return {
+      error: {
+        ok: false,
+        status: 0,
+        data: { error: "identity_not_ready" },
+      },
+    };
+  }
+
+  const wallet = normalizeEvmAddress(input.identityInput);
+  const establishedCanonical =
+    input.source === IDENTITY_INPUT_SOCIAL_AA ||
+    input.source === IDENTITY_INPUT_SOCIAL_RELATIONSHIP;
+
+  if (!wallet || !establishedCanonical) {
+    return {
+      error: {
+        ok: false,
+        status: 400,
+        data: {
+          error: wallet
+            ? "canonical_identity_required"
+            : "wallet is required for Coding02 write",
+        },
+      },
+    };
+  }
+
+  const payload = { wallet };
+  const normalizedTxHash = String(txHash ?? "").trim();
+  if (normalizedTxHash) {
+    payload.txHash = normalizedTxHash;
+  }
+
+  return {
+    token,
+    base: String(apiBase ?? getWeb3eduBackendUrl()).replace(/\/$/, ""),
+    payload,
+  };
+}
+
+/**
+ * POST /labs/coding02/start-interaction — Keycloak Bearer required.
+ * Loads the learner's verified Counter from Coding Lab 01.
  * @returns {Promise<{ ok: boolean, status: number, data: object }>}
  */
 export async function postCoding02StartInteraction({
@@ -508,45 +589,33 @@ export async function postCoding02StartInteraction({
   oidcAuthLoading,
   walletEntryLinkedAlias,
   walletEntryResolvePending,
+  idToken,
 } = {}) {
-  const { wallet, owner: ownerPayload } = getEffectiveLabsWalletIdentity(
-    educationalIdentityFields({
-      smartAccount,
-      address,
-      owner,
-      isOidcAuthenticated,
-      socialIdentity,
-      socialIdentityLoading,
-      oidcAuthLoading,
-      walletEntryLinkedAlias,
-      walletEntryResolvePending,
-    })
-  );
-
-  if (!wallet) {
-    return {
-      ok: false,
-      status: 400,
-      data: {
-        error: "wallet is required for /labs/coding02/start-interaction",
-      },
-    };
-  }
-
-  const base = String(apiBase ?? getWeb3eduBackendUrl()).replace(/\/$/, "");
-  const payload = { wallet };
-  if (ownerPayload) {
-    payload.owner = ownerPayload;
+  const prepared = prepareCoding02WriteRequest({
+    apiBase,
+    idToken,
+    smartAccount,
+    address,
+    owner,
+    isOidcAuthenticated,
+    socialIdentity,
+    socialIdentityLoading,
+    oidcAuthLoading,
+    walletEntryLinkedAlias,
+    walletEntryResolvePending,
+  });
+  if (prepared.error) {
+    return prepared.error;
   }
 
   try {
-    const res = await fetch(`${base}/labs/coding02/start-interaction`, {
+    const res = await fetch(`${prepared.base}/labs/coding02/start-interaction`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: buildLabWriteAuthHeaders(prepared.token),
+      body: JSON.stringify(prepared.payload),
     });
     const data = await res.json().catch(() => ({}));
-    if (import.meta.env.DEV && data?.identityKey != null) {
+    if (import.meta.env?.DEV && data?.identityKey != null) {
       // eslint-disable-next-line no-console -- backend integration diagnostic
       console.log("CODING02 START IDENTITY KEY", data.identityKey);
     }
@@ -565,7 +634,8 @@ export async function postCoding02StartInteraction({
 }
 
 /**
- * POST /labs/coding02/verify-increment — checks that increment() changed on-chain state.
+ * POST /labs/coding02/verify-increment — Keycloak Bearer required.
+ * Checks that increment() changed on-chain state.
  * @returns {Promise<{ ok: boolean, status: number, data: object }>}
  */
 export async function postCoding02VerifyIncrement({
@@ -579,52 +649,45 @@ export async function postCoding02VerifyIncrement({
   oidcAuthLoading,
   walletEntryLinkedAlias,
   walletEntryResolvePending,
+  idToken,
   txHash,
 } = {}) {
-  const { wallet, owner: ownerPayload } = getEffectiveLabsWalletIdentity(
-    educationalIdentityFields({
-      smartAccount,
-      address,
-      owner,
-      isOidcAuthenticated,
-      socialIdentity,
-      socialIdentityLoading,
-      oidcAuthLoading,
-      walletEntryLinkedAlias,
-      walletEntryResolvePending,
-    })
-  );
-
-  if (!wallet) {
-    return {
-      ok: false,
-      status: 400,
-      data: {
-        error: "wallet is required for /labs/coding02/verify-increment",
-      },
-    };
-  }
-
-  const base = String(apiBase ?? getWeb3eduBackendUrl()).replace(/\/$/, "");
-  const payload = { wallet };
-  if (ownerPayload) {
-    payload.owner = ownerPayload;
-  }
-  const normalizedTxHash = String(txHash ?? "").trim();
-  if (normalizedTxHash) {
-    payload.txHash = normalizedTxHash;
+  const prepared = prepareCoding02WriteRequest({
+    apiBase,
+    idToken,
+    txHash,
+    smartAccount,
+    address,
+    owner,
+    isOidcAuthenticated,
+    socialIdentity,
+    socialIdentityLoading,
+    oidcAuthLoading,
+    walletEntryLinkedAlias,
+    walletEntryResolvePending,
+  });
+  if (prepared.error) {
+    return prepared.error;
   }
 
   try {
-    const res = await fetch(`${base}/labs/coding02/verify-increment`, {
+    const res = await fetch(`${prepared.base}/labs/coding02/verify-increment`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: buildLabWriteAuthHeaders(prepared.token),
+      body: JSON.stringify(prepared.payload),
     });
     const data = await res.json().catch(() => ({}));
-    if (import.meta.env.DEV && data?.identityKey != null) {
+    if (import.meta.env?.DEV && data?.identityKey != null) {
       // eslint-disable-next-line no-console -- backend integration diagnostic
       console.log("CODING02 VERIFY IDENTITY KEY", data.identityKey);
+    }
+    // Auth / identity failures must never look like a successful verification.
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+      };
     }
     const currentValue = data.finalValue ?? data.currentValue;
     const valueIncreased =
@@ -632,7 +695,7 @@ export async function postCoding02VerifyIncrement({
       currentValue != null &&
       BigInt(String(currentValue)) > BigInt(String(data.initialValue));
     return {
-      ok: res.ok && (data?.ok === true || valueIncreased),
+      ok: data?.ok === true || valueIncreased,
       status: res.status,
       data,
     };
