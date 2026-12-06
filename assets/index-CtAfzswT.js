@@ -1,1 +1,0 @@
-import{j as o}from"./vendor-react-BnCQlMf7.js";import{P as r}from"./Poe-DxeLYEvt.js";import"./vendor-noble-9sKNZ0zM.js";import"./index-Cw-4WcGR.js";import"./theme-CllK3pJ1.js";function a(){return o.jsx(r,{language:"EN"})}export{a as default};
