@@ -505,7 +505,8 @@ export async function postCoding01AttributeDeployment({
  * - owner: intentionally omitted — getEffectiveLabsWalletIdentity may attach an
  *   unrelated connected EOA, which the corrected backend rejects as a
  *   non-canonical assertion. Production da9f7e4 parses owner but does not use it.
- * - txHash: optional evidence metadata on verify only
+ * - txHash: required for first-time v2 verify (evidence only; never authorization)
+ * - sessionId: required for first-time v2 verify / restart when current session is v2
  *
  * Destination authority on the corrected backend is the Keycloak subject.
  * ``wallet`` remains for da9f7e4 destination resolution and as an optional
@@ -517,6 +518,7 @@ export function prepareCoding02WriteRequest({
   apiBase,
   idToken,
   txHash,
+  sessionId,
   ...identityArgs
 } = {}) {
   const token = normalizeIdToken(idToken);
@@ -564,6 +566,10 @@ export function prepareCoding02WriteRequest({
   const normalizedTxHash = String(txHash ?? "").trim();
   if (normalizedTxHash) {
     payload.txHash = normalizedTxHash;
+  }
+  const normalizedSessionId = String(sessionId ?? "").trim();
+  if (normalizedSessionId) {
+    payload.sessionId = normalizedSessionId;
   }
 
   return {
@@ -651,11 +657,13 @@ export async function postCoding02VerifyIncrement({
   walletEntryResolvePending,
   idToken,
   txHash,
+  sessionId,
 } = {}) {
   const prepared = prepareCoding02WriteRequest({
     apiBase,
     idToken,
     txHash,
+    sessionId,
     smartAccount,
     address,
     owner,
@@ -681,7 +689,7 @@ export async function postCoding02VerifyIncrement({
       // eslint-disable-next-line no-console -- backend integration diagnostic
       console.log("CODING02 VERIFY IDENTITY KEY", data.identityKey);
     }
-    // Auth / identity failures must never look like a successful verification.
+    // Auth / identity / evidence failures must never look like successful verification.
     if (!res.ok) {
       return {
         ok: false,
@@ -689,13 +697,73 @@ export async function postCoding02VerifyIncrement({
         data,
       };
     }
-    const currentValue = data.finalValue ?? data.currentValue;
-    const valueIncreased =
-      data.initialValue != null &&
-      currentValue != null &&
-      BigInt(String(currentValue)) > BigInt(String(data.initialValue));
     return {
-      ok: data?.ok === true || valueIncreased,
+      ok:
+        data?.ok === true &&
+        data?.stateChangeVerified === true &&
+        Number(data?.evidenceVersion) === 2,
+      status: res.status,
+      data,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: { error: err?.message || "Network error" },
+    };
+  }
+}
+
+/**
+ * POST /labs/coding02/restart-interaction — Keycloak Bearer required (SEC-CODING02-02 OD-1).
+ * Explicit archive + new v2 baseline. Never used as a silent side effect of start.
+ * @returns {Promise<{ ok: boolean, status: number, data: object }>}
+ */
+export async function postCoding02RestartInteraction({
+  apiBase,
+  smartAccount,
+  address,
+  owner,
+  isOidcAuthenticated,
+  socialIdentity,
+  socialIdentityLoading,
+  oidcAuthLoading,
+  walletEntryLinkedAlias,
+  walletEntryResolvePending,
+  idToken,
+  sessionId,
+} = {}) {
+  const prepared = prepareCoding02WriteRequest({
+    apiBase,
+    idToken,
+    sessionId,
+    smartAccount,
+    address,
+    owner,
+    isOidcAuthenticated,
+    socialIdentity,
+    socialIdentityLoading,
+    oidcAuthLoading,
+    walletEntryLinkedAlias,
+    walletEntryResolvePending,
+  });
+  if (prepared.error) {
+    return prepared.error;
+  }
+
+  try {
+    const res = await fetch(`${prepared.base}/labs/coding02/restart-interaction`, {
+      method: "POST",
+      headers: buildLabWriteAuthHeaders(prepared.token),
+      body: JSON.stringify(prepared.payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (import.meta.env?.DEV && data?.identityKey != null) {
+      // eslint-disable-next-line no-console -- backend integration diagnostic
+      console.log("CODING02 RESTART IDENTITY KEY", data.identityKey);
+    }
+    return {
+      ok: res.ok && data?.ok === true,
       status: res.status,
       data,
     };

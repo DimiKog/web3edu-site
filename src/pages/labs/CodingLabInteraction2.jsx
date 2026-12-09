@@ -7,9 +7,20 @@ import { useEducationalIdentityArgs } from "../../hooks/useEducationalIdentityAr
 import { getWeb3eduBackendUrl } from "../../lib/web3eduBackend.js";
 import {
     getEffectiveLabsWalletIdentity,
+    postCoding02RestartInteraction,
     postCoding02StartInteraction,
     postCoding02VerifyIncrement,
 } from "../../utils/labWriteApi.js";
+import {
+    coding02CompletionEligible,
+    getCoding02DisplayTxHash,
+    getCoding02FinalValue,
+    getCoding02ObservedValue,
+    hydrateCoding02Session,
+    isCoding02EvidenceUpgradeRequired,
+    isCoding02VerifySuccess,
+    mapCoding02EvidenceError,
+} from "../../utils/coding02Evidence.js";
 import {
     AlertTriangle,
     CheckCircle2,
@@ -24,30 +35,6 @@ import {
 
 const INCREMENT_SELECTOR = "0xd09de08a";
 const counterAbi = ["function value() view returns (uint256)"];
-
-function getVerifyCurrentValue(data) {
-    if (!data) return null;
-    if (data.finalValue != null) return String(data.finalValue);
-    if (data.currentValue != null) return String(data.currentValue);
-    return null;
-}
-
-function hasVerifyValueIncrease(initial, current) {
-    if (initial == null || current == null) return false;
-    try {
-        return BigInt(String(current)) > BigInt(String(initial));
-    } catch {
-        return false;
-    }
-}
-
-function isCoding02VerifySuccess(result, data) {
-    if (!result?.ok || !data) return false;
-    // Rejected auth / identity must never surface as a verified increment.
-    if (result.status === 401 || result.status === 403) return false;
-    if (data.stateChangeVerified === true) return true;
-    return hasVerifyValueIncrease(data.initialValue, getVerifyCurrentValue(data));
-}
 
 function shouldShowCoding02VerifyFailure(result, data) {
     if (isCoding02VerifySuccess(result, data)) return false;
@@ -67,6 +54,14 @@ function isCoding02AuthError(result) {
         return true;
     }
     return result?.status === 401 || result?.status === 403;
+}
+
+function coding02ErrorMessage(result, lang, fallback) {
+    const data = result?.data;
+    const code = data?.error;
+    if (code) return mapCoding02EvidenceError(code, lang);
+    if (data?.message) return String(data.message);
+    return fallback;
 }
 
 const CONTENT = {
@@ -140,9 +135,21 @@ const CONTENT = {
         finalValueResultLabel: "Final value",
         stateChangeVerifiedLabel: "State change verified",
         verifyRequiresTxHash: "Transaction hash missing — send increment() first, then verify.",
+        verifyRequiresSession:
+            "Session id missing — load your Coding Lab 02 session before verifying.",
         incrementNotDetected:
             "Increment not detected yet. Wait for confirmation and try again.",
         verifySuccess: "Counter increment verified on Besu Edu-Net.",
+        observedValueLabel: "Observed value",
+        evidenceUpgradeTitle: "Evidence upgrade required",
+        evidenceUpgradeBody:
+            "Your previous Coding Lab 02 evidence cannot complete under the new verification rules. Explicitly restart the interaction session, send a new increment, and verify again. Existing completed rewards are not revoked.",
+        restartButton: "Restart interaction session",
+        restartingButton: "Restarting…",
+        restartSuccess: "Session restarted. Continue with a new increment and verification.",
+        verifiedRestored:
+            "Verified Coding Lab 02 evidence restored from the server. No new increment is required.",
+        alreadyVerifiedHint: "Server-persisted verification is already complete for this session.",
         checkpointQuestion: "Which operation changes blockchain state?",
         checkpointOptions: [
             "Reading value()",
@@ -261,9 +268,23 @@ const CONTENT = {
         stateChangeVerifiedLabel: "Επαληθεύτηκε αλλαγή κατάστασης",
         verifyRequiresTxHash:
             "Λείπει transaction hash — στείλε πρώτα increment() και μετά επαλήθευσε.",
+        verifyRequiresSession:
+            "Λείπει session id — φόρτωσε πρώτα τη συνεδρία Coding Lab 02 πριν την επαλήθευση.",
         incrementNotDetected:
             "Δεν εντοπίστηκε ακόμη increment. Περίμενε επιβεβαίωση και δοκίμασε ξανά.",
         verifySuccess: "Το increment του Counter επαληθεύτηκε στο Besu Edu-Net.",
+        observedValueLabel: "Παρατηρημένη τιμή",
+        evidenceUpgradeTitle: "Απαιτείται αναβάθμιση αποδεικτικών",
+        evidenceUpgradeBody:
+            "Τα προηγούμενα αποδεικτικά Coding Lab 02 δεν μπορούν να ολοκληρωθούν με τους νέους κανόνες επαλήθευσης. Κάνε ρητή επανεκκίνηση της συνεδρίας, στείλε νέο increment και επαλήθευσε ξανά. Οι ήδη δοσμένες ανταμοιβές δεν αναιρούνται.",
+        restartButton: "Επανεκκίνηση συνεδρίας αλληλεπίδρασης",
+        restartingButton: "Επανεκκίνηση…",
+        restartSuccess:
+            "Η συνεδρία επανεκκινήθηκε. Συνέχισε με νέο increment και επαλήθευση.",
+        verifiedRestored:
+            "Τα επαληθευμένα αποδεικτικά Coding Lab 02 επαναφέρθηκαν από τον server. Δεν απαιτείται νέο increment.",
+        alreadyVerifiedHint:
+            "Η επαλήθευση του server για αυτή τη συνεδρία είναι ήδη ολοκληρωμένη.",
         checkpointQuestion: "Ποια λειτουργία αλλάζει την κατάσταση του blockchain;",
         checkpointOptions: [
             "Ανάγνωση value()",
@@ -328,6 +349,13 @@ export default function CodingLabInteraction2({ lang = "en" }) {
     const [lab01Missing, setLab01Missing] = useState(false);
     const [contractAddress, setContractAddress] = useState(null);
     const [initialValueFromBackend, setInitialValueFromBackend] = useState(null);
+    const [sessionId, setSessionId] = useState(null);
+    const [evidenceVersion, setEvidenceVersion] = useState(null);
+    const [evidenceUpgradeRequired, setEvidenceUpgradeRequired] = useState(false);
+    const [persistedTxHash, setPersistedTxHash] = useState(null);
+    const [restartLoading, setRestartLoading] = useState(false);
+    const [restartError, setRestartError] = useState(null);
+    const [restartNotice, setRestartNotice] = useState(null);
 
     const [readLoading, setReadLoading] = useState(false);
     const [readValue, setReadValue] = useState(null);
@@ -351,6 +379,38 @@ export default function CodingLabInteraction2({ lang = "en" }) {
     const sessionStartedRef = useRef(false);
     const lockedInitialValueRef = useRef(null);
 
+    const applyHydratedSession = useCallback((data) => {
+        const hydrated = hydrateCoding02Session(data);
+        sessionStartedRef.current = true;
+        setSessionLoaded(true);
+        setContractAddress(hydrated.contractAddress);
+        setSessionId(hydrated.sessionId);
+        setEvidenceVersion(hydrated.evidenceVersion);
+        setEvidenceUpgradeRequired(hydrated.evidenceUpgradeRequired);
+        setPersistedTxHash(hydrated.persistedTxHash);
+        setStateChangeVerified(hydrated.stateChangeVerified);
+        setVerifyResult(hydrated.verifyResult);
+        setVerifyError(null);
+
+        if (hydrated.initialValue != null) {
+            lockedInitialValueRef.current = hydrated.initialValue;
+            setInitialValueFromBackend(hydrated.initialValue);
+        }
+
+        if (hydrated.stateChangeVerified) {
+            // Restore verified progress without requiring another local increment.
+            setIncrementSent(true);
+            setIncrementConfirmed(true);
+            setIncrementTxHash(null);
+            setReadDone(true);
+            if (hydrated.observedValue != null) {
+                setReadValue(hydrated.observedValue);
+            } else if (hydrated.initialValue != null) {
+                setReadValue(hydrated.initialValue);
+            }
+        }
+    }, []);
+
     const loadSession = useCallback(async () => {
         if (!progressWallet || !identityArgs.idToken) {
             setSessionError(copy.walletRequired);
@@ -365,6 +425,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
         setSessionLoading(true);
         setSessionError(null);
         setLab01Missing(false);
+        setRestartError(null);
 
         try {
             const result = await postCoding02StartInteraction({
@@ -372,28 +433,20 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                 ...identityArgs,
             });
 
-            if (result.ok) {
-                sessionStartedRef.current = true;
-                setSessionLoaded(true);
-                setContractAddress(result.data.contractAddress ?? null);
-
-                if (
-                    lockedInitialValueRef.current == null &&
-                    result.data.initialValue != null
-                ) {
-                    lockedInitialValueRef.current = String(result.data.initialValue);
-                    setInitialValueFromBackend(String(result.data.initialValue));
+            if (result.ok || (result.data?.contractAddress && result.data?.initialValue != null)) {
+                applyHydratedSession(result.data);
+                if (isCoding02EvidenceUpgradeRequired(result.data)) {
+                    setEvidenceUpgradeRequired(true);
                 }
             } else if (isCoding02AuthError(result)) {
                 setLab01Missing(false);
                 setSessionError(copy.walletRequired);
             } else {
-                const message =
-                    result.data?.message ||
-                    result.data?.error ||
-                    copy.lab01Required;
+                const message = coding02ErrorMessage(result, lang, copy.lab01Required);
                 const missingLab01 =
-                    /coding lab 01|coding01|lab 01|complete.*first/i.test(message);
+                    /coding lab 01|coding01|lab 01|complete.*first/i.test(
+                        result.data?.message || result.data?.error || ""
+                    );
                 setLab01Missing(missingLab01);
                 setSessionError(missingLab01 ? copy.lab01Required : message);
             }
@@ -408,6 +461,8 @@ export default function CodingLabInteraction2({ lang = "en" }) {
         identityArgs,
         copy.walletRequired,
         copy.lab01Required,
+        applyHydratedSession,
+        lang,
     ]);
 
     const handleReadValue = async () => {
@@ -438,6 +493,9 @@ export default function CodingLabInteraction2({ lang = "en" }) {
 
     const handleIncrement = async () => {
         if (!contractAddress) return;
+        if (evidenceUpgradeRequired || stateChangeVerified) {
+            return;
+        }
 
         if (!window.ethereum) {
             setIncrementError(copy.walletConnectRequired);
@@ -446,6 +504,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
 
         setIncrementPending(true);
         setIncrementError(null);
+        setRestartNotice(null);
 
         try {
             const provider = new BrowserProvider(window.ethereum);
@@ -472,6 +531,21 @@ export default function CodingLabInteraction2({ lang = "en" }) {
             return;
         }
 
+        if (stateChangeVerified && persistedTxHash) {
+            setVerifyError(null);
+            return;
+        }
+
+        if (evidenceUpgradeRequired) {
+            setVerifyError(mapCoding02EvidenceError("evidence_upgrade_required", lang));
+            return;
+        }
+
+        if (!sessionId) {
+            setVerifyError(copy.verifyRequiresSession);
+            return;
+        }
+
         if (!incrementTxHash) {
             setVerifyError(copy.verifyRequiresTxHash);
             return;
@@ -480,20 +554,25 @@ export default function CodingLabInteraction2({ lang = "en" }) {
         setVerifyLoading(true);
         setVerifyError(null);
         setVerifyResult(null);
-        setStateChangeVerified(false);
 
         try {
             const result = await postCoding02VerifyIncrement({
                 apiBase,
                 ...identityArgs,
                 txHash: incrementTxHash,
+                sessionId,
             });
 
             const responseData = result.data ?? null;
             setVerifyResult(responseData);
 
             if (isCoding02VerifySuccess(result, responseData)) {
+                const hydrated = hydrateCoding02Session(responseData);
                 setStateChangeVerified(true);
+                setEvidenceVersion(hydrated.evidenceVersion);
+                setEvidenceUpgradeRequired(false);
+                setPersistedTxHash(hydrated.persistedTxHash);
+                setSessionId(hydrated.sessionId || sessionId);
                 setVerifyError(null);
                 return;
             }
@@ -504,17 +583,77 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                 return;
             }
 
+            if (isCoding02EvidenceUpgradeRequired(responseData)) {
+                setEvidenceUpgradeRequired(true);
+                setVerifyError(mapCoding02EvidenceError("evidence_upgrade_required", lang));
+                return;
+            }
+
             if (shouldShowCoding02VerifyFailure(result, responseData)) {
                 setVerifyError(
-                    responseData?.message ||
-                        responseData?.error ||
-                        copy.incrementNotDetected
+                    coding02ErrorMessage(result, lang, copy.incrementNotDetected)
                 );
             }
         } catch {
             setVerifyError(copy.incrementNotDetected);
         } finally {
             setVerifyLoading(false);
+        }
+    };
+
+    const handleRestartInteraction = async () => {
+        if (!progressWallet || !identityArgs.idToken) {
+            setRestartError(copy.walletRequired);
+            return;
+        }
+
+        setRestartLoading(true);
+        setRestartError(null);
+        setRestartNotice(null);
+
+        try {
+            const result = await postCoding02RestartInteraction({
+                apiBase,
+                ...identityArgs,
+                sessionId: sessionId || undefined,
+            });
+
+            if (!result.ok) {
+                setRestartError(
+                    coding02ErrorMessage(
+                        result,
+                        lang,
+                        mapCoding02EvidenceError(result.data?.error, lang)
+                    )
+                );
+                return;
+            }
+
+            // Reset local interaction state after successful explicit restart.
+            lockedInitialValueRef.current = null;
+            setIncrementPending(false);
+            setIncrementTxHash(null);
+            setIncrementSent(false);
+            setIncrementConfirmed(false);
+            setIncrementError(null);
+            setVerifyLoading(false);
+            setVerifyResult(null);
+            setVerifyError(null);
+            setStateChangeVerified(false);
+            setPersistedTxHash(null);
+            setReadDone(false);
+            setReadValue(null);
+            setCheckpointAnswer(null);
+            setCheckpointSubmitted(false);
+            setCheckpointCorrect(false);
+            setEvidenceUpgradeRequired(false);
+
+            applyHydratedSession(result.data);
+            setRestartNotice(copy.restartSuccess);
+        } catch {
+            setRestartError(mapCoding02EvidenceError("rpc_error", lang));
+        } finally {
+            setRestartLoading(false);
         }
     };
 
@@ -534,6 +673,13 @@ export default function CodingLabInteraction2({ lang = "en" }) {
         setLab01Missing(false);
         setContractAddress(null);
         setInitialValueFromBackend(null);
+        setSessionId(null);
+        setEvidenceVersion(null);
+        setEvidenceUpgradeRequired(false);
+        setPersistedTxHash(null);
+        setRestartLoading(false);
+        setRestartError(null);
+        setRestartNotice(null);
         setReadLoading(false);
         setReadValue(null);
         setReadDone(false);
@@ -580,18 +726,38 @@ export default function CodingLabInteraction2({ lang = "en" }) {
         return idx === -1 ? stepItems.length : idx;
     }, [sessionLoaded, readDone, incrementSent, stateChangeVerified, checkpointCorrect, stepItems.length]);
 
-    const isComplete =
-        sessionLoaded &&
-        incrementSent &&
-        stateChangeVerified &&
-        checkpointCorrect;
+    const isComplete = coding02CompletionEligible({
+        sessionLoaded,
+        stateChangeVerified,
+        evidenceUpgradeRequired,
+        checkpointCorrect,
+        evidenceVersion,
+    });
 
     const verifySuccessInitial =
-        verifyResult?.initialValue != null ? String(verifyResult.initialValue) : null;
-    const verifySuccessCurrent = getVerifyCurrentValue(verifyResult);
+        verifyResult?.initialValue != null
+            ? String(verifyResult.initialValue)
+            : initialValueFromBackend;
+    const verifySuccessObserved = getCoding02ObservedValue(verifyResult);
+    const verifySuccessFinal = getCoding02FinalValue(verifyResult);
     const verifyFailureInitial =
         verifyResult?.initialValue != null ? String(verifyResult.initialValue) : null;
-    const verifyFailureCurrent = getVerifyCurrentValue(verifyResult);
+    const verifyFailureCurrent = getCoding02ObservedValue(verifyResult);
+    const displayTxHash = getCoding02DisplayTxHash({
+        stateChangeVerified,
+        persistedTxHash,
+        verifyResult,
+        localTxHash: incrementTxHash,
+    });
+    const canSendIncrement =
+        sessionLoaded && !evidenceUpgradeRequired && !stateChangeVerified;
+    const canVerify =
+        !stateChangeVerified &&
+        !evidenceUpgradeRequired &&
+        Boolean(sessionId) &&
+        incrementConfirmed &&
+        Boolean(incrementTxHash) &&
+        !verifyLoading;
 
     const simulatorContent = (
         <div className="rounded-[2rem] border border-slate-200/70 bg-white/80 p-6 shadow-sm backdrop-blur-xl dark:border-white/10 dark:bg-white/[0.04] sm:p-7">
@@ -706,6 +872,50 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                                             <span className="font-mono">{initialValueFromBackend}</span>
                                         </div>
                                     )}
+                                    {stateChangeVerified && !evidenceUpgradeRequired && (
+                                        <p className="pt-1 text-sm leading-6">{copy.verifiedRestored}</p>
+                                    )}
+                                </div>
+                            )}
+
+                            {evidenceUpgradeRequired && sessionLoaded && (
+                                <div className="mt-4 space-y-3 rounded-2xl border border-amber-300/60 bg-amber-50 px-4 py-4 text-sm text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
+                                    <div className="flex items-start gap-2 font-semibold">
+                                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                        <span>{copy.evidenceUpgradeTitle}</span>
+                                    </div>
+                                    <p className="leading-7">{copy.evidenceUpgradeBody}</p>
+                                    <button
+                                        type="button"
+                                        onClick={handleRestartInteraction}
+                                        disabled={restartLoading || !progressWallet}
+                                        className={`inline-flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold transition ${
+                                            restartLoading || !progressWallet
+                                                ? "cursor-not-allowed border border-slate-200/70 bg-slate-100 text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
+                                                : "border border-amber-400/70 bg-white text-amber-900 hover:bg-amber-100 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-50 dark:hover:bg-amber-400/25"
+                                        }`}
+                                    >
+                                        {restartLoading ? (
+                                            <>
+                                                <Loader2 className="h-4 w-4 animate-spin" />
+                                                {copy.restartingButton}
+                                            </>
+                                        ) : (
+                                            copy.restartButton
+                                        )}
+                                    </button>
+                                    {restartError && (
+                                        <div className="flex items-start gap-2">
+                                            <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                                            <span>{restartError}</span>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {restartNotice && !evidenceUpgradeRequired && (
+                                <div className="mt-4 rounded-2xl border border-emerald-300/60 bg-emerald-50 px-4 py-3 text-sm text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">
+                                    {restartNotice}
                                 </div>
                             )}
 
@@ -789,9 +999,9 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                             <button
                                 type="button"
                                 onClick={handleIncrement}
-                                disabled={!sessionLoaded || incrementPending}
+                                disabled={!canSendIncrement || incrementPending}
                                 className={`mt-4 inline-flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold transition ${
-                                    !sessionLoaded || incrementPending
+                                    !canSendIncrement || incrementPending
                                         ? "cursor-not-allowed border border-slate-200/70 bg-slate-100 text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
                                         : "border border-cyan-300/70 bg-cyan-50 text-cyan-700 hover:bg-cyan-100 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/15"
                                 }`}
@@ -805,7 +1015,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                                     copy.incrementButton
                                 )}
                             </button>
-                            {incrementSent && (
+                            {incrementSent && !stateChangeVerified && (
                                 <div className="mt-4 space-y-2 rounded-2xl border border-emerald-300/60 bg-emerald-50 px-4 py-4 text-sm text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">
                                     <div className="flex items-start gap-2">
                                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
@@ -843,52 +1053,56 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                             <p className="mt-2 text-sm leading-7 text-slate-600 dark:text-slate-300">
                                 {copy.verifySectionDescription}
                             </p>
-                            <button
-                                type="button"
-                                onClick={handleVerifyIncrement}
-                                disabled={!incrementConfirmed || !incrementTxHash || verifyLoading}
-                                className={`mt-4 inline-flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold transition ${
-                                    !incrementConfirmed || !incrementTxHash || verifyLoading
-                                        ? "cursor-not-allowed border border-slate-200/70 bg-slate-100 text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
-                                        : "border border-cyan-300/70 bg-cyan-50 text-cyan-700 hover:bg-cyan-100 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/15"
-                                }`}
-                            >
-                                {verifyLoading ? (
-                                    <>
-                                        <Loader2 className="h-4 w-4 animate-spin" />
-                                        {copy.verifyingButton}
-                                    </>
-                                ) : (
-                                    copy.verifyButton
-                                )}
-                            </button>
+                            {!stateChangeVerified && (
+                                <button
+                                    type="button"
+                                    onClick={handleVerifyIncrement}
+                                    disabled={!canVerify}
+                                    className={`mt-4 inline-flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold transition ${
+                                        !canVerify
+                                            ? "cursor-not-allowed border border-slate-200/70 bg-slate-100 text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
+                                            : "border border-cyan-300/70 bg-cyan-50 text-cyan-700 hover:bg-cyan-100 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/15"
+                                    }`}
+                                >
+                                    {verifyLoading ? (
+                                        <>
+                                            <Loader2 className="h-4 w-4 animate-spin" />
+                                            {copy.verifyingButton}
+                                        </>
+                                    ) : (
+                                        copy.verifyButton
+                                    )}
+                                </button>
+                            )}
                             {stateChangeVerified && verifyResult && (
                                 <div className="mt-4 space-y-2 rounded-2xl border border-emerald-300/60 bg-emerald-50 px-4 py-4 text-sm text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">
                                     <div className="flex items-start gap-2 font-semibold">
                                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
                                         <span>{copy.verifySuccess}</span>
                                     </div>
+                                    <p className="text-sm leading-6">{copy.alreadyVerifiedHint}</p>
                                     {verifySuccessInitial != null && (
                                         <div>
                                             <span className="font-semibold">{copy.initialValueResultLabel}: </span>
                                             <span className="font-mono">{verifySuccessInitial}</span>
                                         </div>
                                     )}
-                                    {verifySuccessCurrent != null && (
+                                    {verifySuccessObserved != null && (
                                         <div>
-                                            <span className="font-semibold">
-                                                {verifyResult.finalValue != null
-                                                    ? copy.finalValueResultLabel
-                                                    : copy.currentValueResultLabel}
-                                                :{" "}
-                                            </span>
-                                            <span className="font-mono">{verifySuccessCurrent}</span>
+                                            <span className="font-semibold">{copy.observedValueLabel}: </span>
+                                            <span className="font-mono">{verifySuccessObserved}</span>
                                         </div>
                                     )}
-                                    {incrementTxHash && (
+                                    {verifySuccessFinal != null && (
+                                        <div>
+                                            <span className="font-semibold">{copy.finalValueResultLabel}: </span>
+                                            <span className="font-mono">{verifySuccessFinal}</span>
+                                        </div>
+                                    )}
+                                    {displayTxHash && (
                                         <div>
                                             <span className="font-semibold">{copy.txHashLabel}: </span>
-                                            <span className="font-mono break-all">{incrementTxHash}</span>
+                                            <span className="font-mono break-all">{displayTxHash}</span>
                                         </div>
                                     )}
                                 </div>
@@ -906,12 +1120,7 @@ export default function CodingLabInteraction2({ lang = "en" }) {
                                                 <span className="font-mono">{verifyFailureInitial}</span>
                                             </div>
                                             <div>
-                                                <span className="font-semibold">
-                                                    {verifyResult?.finalValue != null
-                                                        ? copy.finalValueResultLabel
-                                                        : copy.currentValueResultLabel}
-                                                    :{" "}
-                                                </span>
+                                                <span className="font-semibold">{copy.observedValueLabel}: </span>
                                                 <span className="font-mono">{verifyFailureCurrent}</span>
                                             </div>
                                         </div>
