@@ -9,6 +9,7 @@ import {
     getWeb3eduBackendUrl,
 } from "../lib/web3eduBackend.js";
 import { getEducationalIdentityInput, getLabsStatusReadIdentity, postLabsStart, postLabsComplete } from "../utils/labWriteApi.js";
+import { mapCoding02EvidenceError } from "../utils/coding02Evidence.js";
 
 const COPY = {
     en: {
@@ -265,9 +266,11 @@ export default function LabCompletionClaim({
 
             if (!ok) {
                 console.error("LAB COMPLETE ERROR RESPONSE", completePayload, status);
-                throw new Error(
-                    completePayload?.error || "Backend rejected completion"
-                );
+                const code = completePayload?.error;
+                if (labId === "coding02" && code) {
+                    throw new Error(mapCoding02EvidenceError(code, language));
+                }
+                throw new Error(code || "Backend rejected completion");
             }
 
             setClaimed(true);

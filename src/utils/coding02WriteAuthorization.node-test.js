@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   prepareCoding02WriteRequest,
+  postCoding02RestartInteraction,
   postCoding02StartInteraction,
   postCoding02VerifyIncrement,
 } from "./labWriteApi.js";
@@ -112,8 +113,9 @@ test("postCoding02StartInteraction sends Bearer and compatibility wallet only", 
   assert.deepEqual(Object.keys(calls[0].body), ["wallet"]);
 });
 
-test("postCoding02VerifyIncrement sends Bearer, wallet, and txHash without owner", async () => {
+test("postCoding02VerifyIncrement sends Bearer, wallet, sessionId, and txHash without owner", async () => {
   const txHash = `0x${"ab".repeat(32)}`;
+  const sessionId = "11111111-2222-4333-8444-555555555555";
   const { result, calls } = await withMockedFetch(
     () => ({
       ok: true,
@@ -123,9 +125,12 @@ test("postCoding02VerifyIncrement sends Bearer, wallet, and txHash without owner
         stateChangeVerified: true,
         initialValue: "4",
         finalValue: "5",
+        sessionId,
+        evidenceVersion: 2,
+        txHash,
       }),
     }),
-    () => postCoding02VerifyIncrement(socialArgs({ txHash }))
+    () => postCoding02VerifyIncrement(socialArgs({ txHash, sessionId }))
   );
 
   assert.equal(result.ok, true);
@@ -134,6 +139,34 @@ test("postCoding02VerifyIncrement sends Bearer, wallet, and txHash without owner
   assert.equal(calls[0].headers.Authorization, `Bearer ${TOKEN}`);
   assert.equal(calls[0].body.wallet.toLowerCase(), SOCIAL_AA.toLowerCase());
   assert.equal(calls[0].body.txHash, txHash);
+  assert.equal(calls[0].body.sessionId, sessionId);
+  assert.equal(Object.hasOwn(calls[0].body, "owner"), false);
+});
+
+test("postCoding02RestartInteraction sends Bearer, wallet, and sessionId", async () => {
+  const sessionId = "11111111-2222-4333-8444-555555555555";
+  const { result, calls } = await withMockedFetch(
+    () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        evidenceVersion: 2,
+        sessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        contractAddress: SOCIAL_AA,
+        initialValue: "8",
+        stateChangeVerified: false,
+      }),
+    }),
+    () => postCoding02RestartInteraction(socialArgs({ sessionId }))
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/labs\/coding02\/restart-interaction$/);
+  assert.equal(calls[0].headers.Authorization, `Bearer ${TOKEN}`);
+  assert.equal(calls[0].body.wallet.toLowerCase(), SOCIAL_AA.toLowerCase());
+  assert.equal(calls[0].body.sessionId, sessionId);
   assert.equal(Object.hasOwn(calls[0].body, "owner"), false);
 });
 
@@ -207,6 +240,8 @@ test("CodingLabInteraction2 passes idToken and maps auth failures", () => {
   assert.match(page, /postCoding02StartInteraction\(\{/);
   assert.match(page, /\.\.\.identityArgs/);
   assert.match(page, /postCoding02VerifyIncrement\(\{/);
+  assert.match(page, /postCoding02RestartInteraction\(\{/);
+  assert.match(page, /sessionId/);
   assert.equal(page.includes("Authorization"), false);
 });
 
@@ -215,15 +250,21 @@ test("labWriteApi Coding02 helpers use buildLabWriteAuthHeaders", () => {
   const prep = src.indexOf("export function prepareCoding02WriteRequest");
   const start = src.indexOf("export async function postCoding02StartInteraction");
   const verify = src.indexOf("export async function postCoding02VerifyIncrement");
+  const restart = src.indexOf("export async function postCoding02RestartInteraction");
   const after = src.indexOf("export async function fetchLm08ContractInspectionChallenge");
   const prepFn = src.slice(prep, start);
   const startFn = src.slice(start, verify);
-  const verifyFn = src.slice(verify, after);
+  const verifyFn = src.slice(verify, restart);
+  const restartFn = src.slice(restart, after);
   assert.match(prepFn, /missing_bearer_token/);
+  assert.match(prepFn, /sessionId/);
   assert.match(src, /owner: intentionally omitted/);
   assert.match(startFn, /buildLabWriteAuthHeaders\(prepared\.token\)/);
   assert.match(verifyFn, /buildLabWriteAuthHeaders\(prepared\.token\)/);
+  assert.match(restartFn, /buildLabWriteAuthHeaders\(prepared\.token\)/);
+  assert.match(restartFn, /\/labs\/coding02\/restart-interaction/);
   assert.equal(startFn.includes('headers: { "Content-Type": "application/json" }'), false);
   assert.equal(verifyFn.includes('headers: { "Content-Type": "application/json" }'), false);
+  assert.equal(restartFn.includes('headers: { "Content-Type": "application/json" }'), false);
   assert.match(src, /prepareCoding02WriteRequest/);
 });
