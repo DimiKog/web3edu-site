@@ -48,9 +48,27 @@ test("hydrated attributed Coding01 shows ownership already verified", () => {
         deploymentAttributed: true,
         deployerAddress: "0xdefdefdefdefdefdefdefdefdefdefdefdefdefde",
         deploymentTxHash: "0x1234567890123456789012345678901234567890123456789012345678901234",
+        completionRequirementsMet: true,
+        verificationResetEligible: true,
+        labCompleted: false,
     });
     assert.equal(hydrated.deploymentAttributed, true);
     assert.equal(hydrated.deploymentAttributionResult.alreadyAttributed, true);
+    assert.equal(hydrated.completionRequirementsMet, true);
+    assert.equal(hydrated.verificationResetEligible, true);
+});
+
+test("legacy completed Coding01 hydrates without active verification", () => {
+    const hydrated = applyCoding01Hydration({
+        ok: true,
+        verified: false,
+        labCompleted: true,
+        completionRequirementsMet: false,
+        verificationResetEligible: false,
+    });
+    assert.equal(hydrated.labCompleted, true);
+    assert.equal(hydrated.contractVerified, false);
+    assert.equal(hydrated.verificationResetEligible, false);
 });
 
 test("hydrated verified-but-not-attributed shows attribution action eligibility", () => {
@@ -73,7 +91,8 @@ test("fresh learner hydration remains null/default", () => {
 test("CodingLabInteraction1 hydrates from fetchCoding01Status on mount", () => {
     const src = readFileSync(join(here, "../pages/labs/CodingLabInteraction1.jsx"), "utf8");
     assert.match(src, /fetchCoding01Status/);
-    assert.match(src, /applyCoding01Hydration/);
+    assert.match(src, /applyCoding01StatusResult/);
+    assert.match(src, /bindCoding01Identity/);
     assert.match(src, /useEffect/);
 });
 
@@ -84,7 +103,10 @@ test("CodingLabInteraction1 hydration failure is non-blocking", () => {
 
 test("CodingLabInteraction1 has no XP mutation in hydration path", () => {
     const src = readFileSync(join(here, "../pages/labs/CodingLabInteraction1.jsx"), "utf8");
-    const hydrationBlock = src.slice(src.indexOf("hydrateCoding01Status"), src.indexOf("const stepItems"));
+    const hydrationBlock = src.slice(
+        src.indexOf("hydrateCoding01Status"),
+        src.indexOf("const progress = coding01ProgressFlags")
+    );
     assert.equal(hydrationBlock.includes("xp_total"), false);
     assert.equal(hydrationBlock.includes("postLabsComplete"), false);
 });

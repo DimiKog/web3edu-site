@@ -496,6 +496,63 @@ export async function postCoding01AttributeDeployment({
 }
 
 /**
+ * POST /labs/coding01/reset-verification — Keycloak Bearer required.
+ * expectedContractAddress is a stale-request consistency check only.
+ * @returns {Promise<{ ok: boolean, status: number, data: object }>}
+ */
+export async function postCoding01ResetVerification({
+  apiBase,
+  expectedContractAddress,
+  idToken,
+} = {}) {
+  const token = normalizeIdToken(idToken);
+  if (!token) {
+    return {
+      ok: false,
+      status: 0,
+      data: { error: "missing_bearer_token" },
+    };
+  }
+  const expected = normalizeEvmAddress(expectedContractAddress);
+  if (!expected) {
+    return {
+      ok: false,
+      status: 400,
+      data: {
+        error: "invalid_expected_contract",
+        message:
+          "expectedContractAddress is required and must be a valid 40-character hex address (0x...).",
+      },
+    };
+  }
+
+  const base = String(apiBase ?? getWeb3eduBackendUrl()).replace(/\/$/, "");
+  const payload = {
+    expectedContractAddress: expected,
+  };
+
+  try {
+    const res = await fetch(`${base}/labs/coding01/reset-verification`, {
+      method: "POST",
+      headers: buildLabWriteAuthHeaders(token),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: res.ok && data?.ok === true,
+      status: res.status,
+      data,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: { error: err?.message || "Network error" },
+    };
+  }
+}
+
+/**
  * SEC-CODING02-01 — prepare Coding02 write auth + compatibility body.
  *
  * Payload contract (compatible with production da9f7e4 and corrected 4236584):

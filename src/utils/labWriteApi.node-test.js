@@ -182,7 +182,7 @@ test("postCoding01AttributeDeployment sends Authorization Bearer with empty body
   const src = read(labWritePath);
   assert.match(src, /export async function postCoding01AttributeDeployment/);
   const fn = src.slice(src.indexOf("export async function postCoding01AttributeDeployment"));
-  const end = fn.indexOf("export async function postCoding02StartInteraction");
+  const end = fn.indexOf("export async function postCoding01ResetVerification");
   const body = end === -1 ? fn : fn.slice(0, end);
   assert.match(body, /normalizeIdToken\(idToken\)/);
   assert.match(body, /buildLabWriteAuthHeaders\(token\)/);
@@ -191,6 +191,21 @@ test("postCoding01AttributeDeployment sends Authorization Bearer with empty body
   assert.match(body, /missing_bearer_token/);
   assert.equal(body.includes("contractAddress"), false);
   assert.equal(body.includes("deployerAddress"), false);
+});
+
+test("postCoding01ResetVerification sends Bearer and expectedContractAddress only", () => {
+  const src = read(labWritePath);
+  assert.match(src, /export async function postCoding01ResetVerification/);
+  const fn = src.slice(src.indexOf("export async function postCoding01ResetVerification"));
+  const end = fn.indexOf("SEC-CODING02-01");
+  const body = end === -1 ? fn : fn.slice(0, end);
+  assert.match(body, /normalizeIdToken\(idToken\)/);
+  assert.match(body, /buildLabWriteAuthHeaders\(token\)/);
+  assert.match(body, /fetch\(`\$\{base\}\/labs\/coding01\/reset-verification`/);
+  assert.match(body, /expectedContractAddress:\s*expected/);
+  assert.match(body, /invalid_expected_contract/);
+  assert.equal(body.includes("getEffectiveLabsWalletIdentity"), false);
+  assert.equal(/wallet\s*:/.test(body), false);
 });
 
 test("fetchCoding01Status sends Bearer GET with no authority fields", () => {

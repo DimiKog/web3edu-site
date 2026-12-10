@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import SystemLabTemplate from "./SystemLabTemplate";
 import LabCompletionClaim from "../../components/LabCompletionClaim";
@@ -9,9 +9,33 @@ import {
     getEffectiveLabsWalletIdentity,
     fetchCoding01Status,
     postCoding01AttributeDeployment,
+    postCoding01ResetVerification,
     postCoding01VerifyContract,
 } from "../../utils/labWriteApi.js";
-import { applyCoding01Hydration } from "../../utils/coding01HydrationView.js";
+import {
+    coding01ClaimUnlockEligible,
+    mapCoding01AttributionError,
+    mapCoding01ResetError,
+} from "../../utils/coding01Eligibility.js";
+import {
+    applyCoding01AttributeFailure,
+    applyCoding01AttributeSuccess,
+    applyCoding01BackendResetSuccess,
+    applyCoding01StatusResult,
+    applyCoding01VerifySuccess,
+    beginCoding01Attribute,
+    beginCoding01Reset,
+    beginCoding01StatusFetch,
+    beginCoding01Verify,
+    bindCoding01Identity,
+    coding01CompletionPresentation,
+    coding01ProgressFlags,
+    createCoding01SessionState,
+    finishCoding01Attribute,
+    finishCoding01Reset,
+    finishCoding01Verify,
+    resetCoding01LocalChecklist,
+} from "../../utils/coding01SessionController.js";
 import { normalizeEvmAddress } from "../../utils/evmAddress.js";
 import {
     AlertTriangle,
@@ -42,14 +66,14 @@ const CONTENT = {
             "Create the Solidity file",
             "Compile the contract",
             "Deploy your contract",
-            "Verify the deployed address",
+            "Verify template and deployment ownership",
             "Pass the checkpoint",
         ],
         instructions: [
             "Open Remix and create a new file named Counter.sol.",
             "Compile the contract successfully using Solidity 0.8.x.",
-            "Deploy the contract to Besu Edu-Net with your browser wallet.",
-            "Paste your deployed contract address below and verify it on Besu Edu-Net through Web3Edu.",
+            "Deploy the contract to Besu Edu-Net with an actively linked wallet.",
+            "Verify the Counter template bytecode, then verify that your linked wallet deployed it.",
             "Answer the checkpoint questions correctly to complete the lab.",
         ],
         backHref: "/labs/coding-01",
@@ -83,7 +107,7 @@ const CONTENT = {
         currentAction: "Current lab state",
         allStepsCompleted: "All required tasks and on-chain verification completed",
         checkpointReadyToClaim:
-            "All tasks, on-chain verification, and the checkpoint are complete. You can now claim the reward.",
+            "All tasks, template verification, deployment ownership, and the checkpoint are complete. You can now claim the reward.",
         checkpointQuestion: "What is the main purpose of deployment in this lab?",
         checkpointOptions: [
             "To create a new live contract instance on-chain at its own address.",
@@ -98,10 +122,12 @@ const CONTENT = {
             "Not quite. Focus on what deployment changes on the blockchain itself: it creates a new contract instance with its own address.",
         completeLabel: "Lab completion",
         completeDescription:
-            "Finish the checklist, verify your deployed contract on Besu Edu-Net, and answer the checkpoint correctly to unlock the reward claim.",
-        verifySectionTitle: "Verify deployed contract",
+            "Finish the checklist, verify the Counter template and deployment ownership on Besu Edu-Net, and answer the checkpoint correctly to unlock the reward claim.",
+        verifySectionTitle: "1. Verify Counter template",
         verifySectionDescription:
-            "Paste the contract address from Remix’s Deployed Contracts panel. Web3Edu will check that bytecode exists on Besu Edu-Net.",
+            "Paste the contract address from Remix’s Deployed Contracts panel. Web3Edu checks that Counter template bytecode exists on Besu Edu-Net. Template verification alone is not enough to claim completion.",
+        dualRequirementHint:
+            "New completions need both: (1) Counter template verification and (2) deployment ownership by an actively linked wallet.",
         contractAddressLabel: "Deployed contract address",
         contractAddressPlaceholder: "0x…",
         verifyButton: "Verify Contract",
@@ -121,31 +147,48 @@ const CONTENT = {
             "Check Remix compiler setting: EVM version Paris.",
             "Blockscout source-code verification is optional and not required for Web3Edu completion.",
         ],
-        deploymentSectionTitle: "Verify deployment ownership",
+        deploymentSectionTitle: "2. Verify deployment ownership",
         deploymentSectionDescription:
-            "Confirm that your linked wallet deployed this contract on Besu Edu-Net. This is separate from bytecode verification above.",
+            "Confirm that an actively linked wallet deployed this contract on Besu Edu-Net. This is separate from template verification above and is required for first-time completion.",
         deploymentAttributeButton: "Verify deployment ownership",
         deploymentAttributingButton: "Checking deployment…",
+        deploymentRetryButton: "Retry ownership check",
         deploymentSuccess: "Deployment ownership verified for your linked wallet.",
         deploymentAlreadyVerified: "Deployment ownership was already verified.",
         deploymentDeployerNotBound:
-            "We could not verify that this deployment belongs to your linked wallet. Your contract bytecode verification above may still be valid.",
+            "This contract appears to have been deployed by a different wallet. Deploy using one of your actively linked wallets, then verify ownership again. Your bytecode verification above remains valid.",
         deploymentExplorerUnavailable:
-            "Blockscout is temporarily unavailable. Try again in a moment.",
+            "Temporary Blockscout or Besu Edu-Net RPC issue. Retry without losing your verified contract address.",
         deploymentRpcFailed:
-            "We could not confirm the deployment transaction on Besu Edu-Net. Try again later.",
+            "Temporary Blockscout or Besu Edu-Net RPC issue. Retry without losing your verified contract address.",
+        deploymentInvalidAttribution:
+            "Stored deployment attribution is invalid. Verify ownership again, or use a different contract when reset is allowed.",
         deploymentGenericFailure:
             "Deployment ownership could not be verified right now.",
+        missingAttributionHint:
+            "Deployment ownership is still missing. Verify it with an actively linked wallet before claiming.",
+        useDifferentContractButton: "Use a different contract",
+        useDifferentContractConfirmTitle: "Clear current verification?",
+        useDifferentContractConfirmBody:
+            "This clears the current Coding Lab 01 verification. You will need to verify another contract and its deployment ownership. Completed rewards are not removed.",
+        useDifferentContractConfirm: "Yes, clear verification",
+        useDifferentContractCancel: "Keep current contract",
+        useDifferentContractWorking: "Clearing verification…",
+        resetSuccessNotice:
+            "Verification cleared. Paste a new contract address to continue.",
         tasks: {
             createFile: "Created the Solidity file in Remix",
             compile: "Compiled the contract successfully",
             deploy: "Deployed the contract to Besu Edu-Net",
-            verify: "Verified the deployed contract on Besu Edu-Net",
+            verify: "Verified the Counter template and deployment ownership",
         },
+        statusRefreshRetryButton: "Refresh completion status",
+        statusRefreshFailed:
+            "Could not refresh authoritative status after ownership verification. Retry before claiming.",
         actionLabels: {
             markDone: "Mark as done",
             markedDone: "Completed",
-            reset: "Reset Lab",
+            reset: "Reset checklist",
         },
         notes: [
             "A Solidity file is source code. It is not yet a deployed blockchain object.",
@@ -183,14 +226,14 @@ contract Counter {
             "Δημιούργησε το Solidity αρχείο",
             "Κάνε compile το contract",
             "Κάνε deploy το contract σου",
-            "Επιβεβαίωσε τη deployed διεύθυνση",
+            "Επαλήθευσε template και ιδιοκτησία deployment",
             "Πέρασε το checkpoint",
         ],
         instructions: [
             "Άνοιξε το Remix και δημιούργησε ένα νέο αρχείο με όνομα Counter.sol.",
             "Κάνε compile το contract επιτυχώς με Solidity 0.8.x.",
-            "Κάνε deploy το contract στο Besu Edu-Net με το browser wallet σου.",
-            "Επικόλλησε τη deployed contract address παρακάτω και επαλήθευσέ τη στο Besu Edu-Net μέσω Web3Edu.",
+            "Κάνε deploy το contract στο Besu Edu-Net με ένα ενεργά συνδεδεμένο wallet.",
+            "Επαλήθευσε το Counter template bytecode και μετά ότι το linked wallet σου έκανε το deploy.",
             "Απάντησε σωστά στο checkpoint για να ολοκληρώσεις το lab.",
         ],
         backHref: "/labs-gr/coding-01",
@@ -224,7 +267,7 @@ contract Counter {
         currentAction: "Τρέχουσα κατάσταση lab",
         allStepsCompleted: "Όλες οι απαιτούμενες εργασίες και η on-chain επαλήθευση ολοκληρώθηκαν",
         checkpointReadyToClaim:
-            "Όλες οι εργασίες, η on-chain επαλήθευση και το checkpoint ολοκληρώθηκαν. Μπορείς τώρα να κάνεις claim το reward.",
+            "Όλες οι εργασίες, η επαλήθευση template, η ιδιοκτησία deployment και το checkpoint ολοκληρώθηκαν. Μπορείς τώρα να κάνεις claim το reward.",
         checkpointQuestion: "Ποιος είναι ο βασικός σκοπός του deployment σε αυτό το lab;",
         checkpointOptions: [
             "Να δημιουργήσει ένα νέο live contract instance on-chain στη δική του διεύθυνση.",
@@ -239,10 +282,12 @@ contract Counter {
             "Όχι ακριβώς. Εστίασε στο τι αλλάζει το deployment στο ίδιο το blockchain: δημιουργεί ένα νέο contract instance με δική του διεύθυνση.",
         completeLabel: "Ολοκλήρωση Lab",
         completeDescription:
-            "Ολοκλήρωσε το checklist, επαλήθευσε το deployed contract στο Besu Edu-Net και απάντησε σωστά στο checkpoint για να ξεκλειδώσεις το reward claim.",
-        verifySectionTitle: "Επαλήθευση deployed contract",
+            "Ολοκλήρωσε το checklist, επαλήθευσε το Counter template και την ιδιοκτησία deployment στο Besu Edu-Net και απάντησε σωστά στο checkpoint για να ξεκλειδώσεις το reward claim.",
+        verifySectionTitle: "1. Επαλήθευση Counter template",
         verifySectionDescription:
-            "Επικόλλησε τη contract address από το Deployed Contracts panel του Remix. Το Web3Edu θα ελέγξει ότι υπάρχει bytecode στο Besu Edu-Net.",
+            "Επικόλλησε τη contract address από το Deployed Contracts panel του Remix. Το Web3Edu ελέγχει ότι υπάρχει Counter template bytecode στο Besu Edu-Net. Μόνο η επαλήθευση template δεν αρκεί για claim.",
+        dualRequirementHint:
+            "Οι νέες ολοκληρώσεις χρειάζονται και τα δύο: (1) επαλήθευση Counter template και (2) ιδιοκτησία deployment από ενεργά συνδεδεμένο wallet.",
         contractAddressLabel: "Deployed contract address",
         contractAddressPlaceholder: "0x…",
         verifyButton: "Επαλήθευση Contract",
@@ -262,31 +307,48 @@ contract Counter {
             "Έλεγξε τη ρύθμιση compiler στο Remix: EVM version Paris.",
             "Η επαλήθευση πηγαίου κώδικα στο Blockscout είναι προαιρετική και δεν απαιτείται για ολοκλήρωση Web3Edu.",
         ],
-        deploymentSectionTitle: "Επαλήθευση ιδιοκτησίας deployment",
+        deploymentSectionTitle: "2. Επαλήθευση ιδιοκτησίας deployment",
         deploymentSectionDescription:
-            "Επιβεβαίωσε ότι το συνδεδεμένο wallet σου έκανε deploy αυτό το contract στο Besu Edu-Net. Αυτό είναι ξεχωριστό από την επαλήθευση bytecode παραπάνω.",
+            "Επιβεβαίωσε ότι ένα ενεργά συνδεδεμένο wallet έκανε deploy αυτό το contract στο Besu Edu-Net. Είναι ξεχωριστό από την επαλήθευση template παραπάνω και απαιτείται για πρώτη ολοκλήρωση.",
         deploymentAttributeButton: "Επαλήθευση ιδιοκτησίας deployment",
         deploymentAttributingButton: "Έλεγχος deployment…",
+        deploymentRetryButton: "Επανάληψη ελέγχου ιδιοκτησίας",
         deploymentSuccess: "Η ιδιοκτησία του deployment επιβεβαιώθηκε για το συνδεδεμένο wallet σου.",
         deploymentAlreadyVerified: "Η ιδιοκτησία του deployment είχε ήδη επιβεβαιωθεί.",
         deploymentDeployerNotBound:
-            "Δεν μπορέσαμε να επιβεβαιώσουμε ότι αυτό το deployment ανήκει στο συνδεδεμένο wallet σου. Η επαλήθευση bytecode του contract παραπάνω μπορεί να παραμένει έγκυρη.",
+            "Αυτό το contract φαίνεται να έγινε deploy από άλλο πορτοφόλι. Κάνε deploy με ένα ενεργά συνδεδεμένο wallet σου και επαλήθευσε ξανά την ιδιοκτησία. Η επαλήθευση bytecode παραπάνω παραμένει έγκυρη.",
         deploymentExplorerUnavailable:
-            "Το Blockscout δεν είναι προσωρινά διαθέσιμο. Δοκίμασε ξανά σε λίγο.",
+            "Προσωρινό πρόβλημα με το Blockscout ή το Besu Edu-Net RPC. Δοκίμασε ξανά χωρίς να χάσεις την επαληθευμένη contract address.",
         deploymentRpcFailed:
-            "Δεν μπορέσαμε να επιβεβαιώσουμε το deployment transaction στο Besu Edu-Net. Δοκίμασε ξανά αργότερα.",
+            "Προσωρινό πρόβλημα με το Blockscout ή το Besu Edu-Net RPC. Δοκίμασε ξανά χωρίς να χάσεις την επαληθευμένη contract address.",
+        deploymentInvalidAttribution:
+            "Η αποθηκευμένη απόδοση deployment δεν είναι έγκυρη. Επαλήθευσε ξανά την ιδιοκτησία ή χρησιμοποίησε διαφορετικό contract αν επιτρέπεται.",
         deploymentGenericFailure:
             "Η ιδιοκτησία του deployment δεν μπόρεσε να επιβεβαιωθεί αυτή τη στιγμή.",
+        missingAttributionHint:
+            "Λείπει ακόμη η ιδιοκτησία deployment. Επαλήθευσέ την με ενεργά συνδεδεμένο wallet πριν το claim.",
+        useDifferentContractButton: "Χρήση διαφορετικού contract",
+        useDifferentContractConfirmTitle: "Εκκαθάριση τρέχουσας επαλήθευσης;",
+        useDifferentContractConfirmBody:
+            "Αυτό καθαρίζει την τρέχουσα επαλήθευση Coding Lab 01. Θα χρειαστεί να επαληθεύσεις άλλο contract και την ιδιοκτησία deployment του. Οι ολοκληρωμένες ανταμοιβές δεν αφαιρούνται.",
+        useDifferentContractConfirm: "Ναι, εκκαθάριση επαλήθευσης",
+        useDifferentContractCancel: "Διατήρηση τρέχοντος contract",
+        useDifferentContractWorking: "Εκκαθάριση επαλήθευσης…",
+        resetSuccessNotice:
+            "Η επαλήθευση καθαρίστηκε. Επικόλλησε νέα contract address για να συνεχίσεις.",
         tasks: {
             createFile: "Δημιούργησα το Solidity αρχείο στο Remix",
             compile: "Έκανα compile το contract επιτυχώς",
             deploy: "Έκανα deploy το contract στο Besu Edu-Net",
-            verify: "Επαλήθευσα το deployed contract στο Besu Edu-Net",
+            verify: "Επαλήθευσα το Counter template και την ιδιοκτησία deployment",
         },
+        statusRefreshRetryButton: "Ανανέωση κατάστασης ολοκλήρωσης",
+        statusRefreshFailed:
+            "Αποτυχία ανανέωσης της επίσημης κατάστασης μετά την επαλήθευση ιδιοκτησίας. Δοκίμασε ξανά πριν το claim.",
         actionLabels: {
             markDone: "Σήμανση ως ολοκληρωμένο",
             markedDone: "Ολοκληρώθηκε",
-            reset: "Επαναφορά Lab",
+            reset: "Επαναφορά checklist",
         },
         notes: [
             "Ένα Solidity αρχείο είναι source code. Δεν είναι ακόμη deployed αντικείμενο του blockchain.",
@@ -347,25 +409,58 @@ export default function CodingLabInteraction1({ lang = "en" }) {
         [identityArgs]
     );
 
-    const [tasks, setTasks] = useState({
-        createFile: false,
-        compile: false,
-        deploy: false,
-    });
-    const [contractAddressInput, setContractAddressInput] = useState("");
-    const [contractVerified, setContractVerified] = useState(false);
-    const [verificationResult, setVerificationResult] = useState(null);
-    const [verificationError, setVerificationError] = useState(null);
-    const [verifying, setVerifying] = useState(false);
-    const [deploymentAttributed, setDeploymentAttributed] = useState(false);
-    const [deploymentAttributionResult, setDeploymentAttributionResult] = useState(null);
-    const [deploymentAttributionError, setDeploymentAttributionError] = useState(null);
-    const [attributingDeployment, setAttributingDeployment] = useState(false);
-    const [checkpointAnswer, setCheckpointAnswer] = useState(null);
-    const [checkpointSubmitted, setCheckpointSubmitted] = useState(false);
-    const [checkpointCorrect, setCheckpointCorrect] = useState(false);
+    const [session, setSession] = useState(() => createCoding01SessionState());
+    const sessionRef = useRef(session);
+    sessionRef.current = session;
+
+    const {
+        tasks,
+        contractAddressInput,
+        contractVerified,
+        verificationResult,
+        verificationError,
+        verifying,
+        deploymentAttributed,
+        deploymentAttributionResult,
+        deploymentAttributionError,
+        attributingDeployment,
+        labCompleted,
+        verificationResetEligible,
+        resetConfirmOpen,
+        resettingVerification,
+        resetError,
+        resetNotice,
+        checkpointAnswer,
+        checkpointSubmitted,
+        checkpointCorrect,
+        statusRefreshError,
+        attributionStatusRetryAvailable,
+    } = session;
+
+    const refreshCoding01Status = async () => {
+        if (!identityArgs.idToken) {
+            return null;
+        }
+        const started = beginCoding01StatusFetch(sessionRef.current);
+        setSession(started.state);
+        sessionRef.current = started.state;
+        const result = await fetchCoding01Status({
+            apiBase,
+            idToken: identityArgs.idToken,
+        });
+        setSession((prev) => {
+            const applied = applyCoding01StatusResult(prev, started.meta, result);
+            sessionRef.current = applied.state;
+            return applied.state;
+        });
+        return result;
+    };
 
     useEffect(() => {
+        const next = bindCoding01Identity(sessionRef.current, identityArgs.idToken || null);
+        setSession(next);
+        sessionRef.current = next;
+
         if (!identityArgs.idToken) {
             return undefined;
         }
@@ -374,29 +469,23 @@ export default function CodingLabInteraction1({ lang = "en" }) {
 
         const hydrateCoding01Status = async () => {
             try {
+                const started = beginCoding01StatusFetch(sessionRef.current);
+                if (!cancelled) {
+                    setSession(started.state);
+                    sessionRef.current = started.state;
+                }
                 const result = await fetchCoding01Status({
                     apiBase,
                     idToken: identityArgs.idToken,
                 });
-                if (cancelled || !result.ok || result.data?.verified !== true) {
+                if (cancelled) {
                     return;
                 }
-
-                const hydrated = applyCoding01Hydration(result.data);
-                if (!hydrated || cancelled) {
-                    return;
-                }
-
-                setContractAddressInput(hydrated.contractAddressInput);
-                setContractVerified(hydrated.contractVerified);
-                setVerificationResult(hydrated.verificationResult);
-                setVerificationError(null);
-
-                if (hydrated.deploymentAttributed) {
-                    setDeploymentAttributed(true);
-                    setDeploymentAttributionResult(hydrated.deploymentAttributionResult);
-                    setDeploymentAttributionError(null);
-                }
+                setSession((prev) => {
+                    const applied = applyCoding01StatusResult(prev, started.meta, result);
+                    sessionRef.current = applied.state;
+                    return applied.state;
+                });
             } catch {
                 /* non-blocking — fresh-session UI remains usable */
             }
@@ -409,13 +498,16 @@ export default function CodingLabInteraction1({ lang = "en" }) {
         };
     }, [apiBase, identityArgs.idToken]);
 
+    const progress = coding01ProgressFlags(session);
+    const completionView = coding01CompletionPresentation(session);
+
     const stepItems = useMemo(() => {
         const current = [
-            tasks.createFile,
-            tasks.compile,
-            tasks.deploy,
-            contractVerified,
-            checkpointCorrect,
+            progress.createFile,
+            progress.compile,
+            progress.deploy,
+            progress.verification,
+            progress.checkpoint,
         ];
 
         return copy.steps.map((title, index) => ({
@@ -424,77 +516,108 @@ export default function CodingLabInteraction1({ lang = "en" }) {
             text: copy.instructions[index],
             complete: current[index],
         }));
-    }, [copy, tasks, contractVerified, checkpointCorrect]);
+    }, [copy, progress.createFile, progress.compile, progress.deploy, progress.verification, progress.checkpoint]);
 
     const currentStep = useMemo(() => {
-        const completion = [tasks.createFile, tasks.compile, tasks.deploy, contractVerified, checkpointCorrect];
+        const completion = [
+            progress.createFile,
+            progress.compile,
+            progress.deploy,
+            progress.verification,
+            progress.checkpoint,
+        ];
         const idx = completion.findIndex((item) => !item);
         return idx === -1 ? stepItems.length : idx;
-    }, [tasks, contractVerified, checkpointCorrect, stepItems.length]);
+    }, [progress.createFile, progress.compile, progress.deploy, progress.verification, progress.checkpoint, stepItems.length]);
 
-    const isComplete =
-        tasks.createFile &&
-        tasks.compile &&
-        tasks.deploy &&
-        contractVerified &&
-        checkpointCorrect;
+    const firstTimeClaimEligible = coding01ClaimUnlockEligible({
+        labCompleted: session.labCompleted,
+        completionRequirementsMet: session.completionRequirementsMet,
+        contractVerified: session.contractVerified,
+        deploymentAttributed: session.deploymentAttributed,
+        checkpointCorrect: session.checkpointCorrect,
+        createFile: session.tasks.createFile,
+        compile: session.tasks.compile,
+        deploy: session.tasks.deploy,
+        statusRefreshError: session.statusRefreshError,
+    });
+    const showCompletionSection = completionView.showSection || firstTimeClaimEligible;
 
     const toggleTask = (key) => {
-        setTasks((prev) => ({ ...prev, [key]: true }));
+        setSession((prev) => {
+            const next = {
+                ...prev,
+                tasks: { ...prev.tasks, [key]: true },
+            };
+            sessionRef.current = next;
+            return next;
+        });
     };
 
     const resetLab = () => {
-        setTasks({
-            createFile: false,
-            compile: false,
-            deploy: false,
+        setSession((prev) => {
+            const next = resetCoding01LocalChecklist(prev);
+            sessionRef.current = next;
+            return next;
         });
-        setContractAddressInput("");
-        setContractVerified(false);
-        setVerificationResult(null);
-        setVerificationError(null);
-        setVerifying(false);
-        setDeploymentAttributed(false);
-        setDeploymentAttributionResult(null);
-        setDeploymentAttributionError(null);
-        setAttributingDeployment(false);
-        setCheckpointAnswer(null);
-        setCheckpointSubmitted(false);
-        setCheckpointCorrect(false);
     };
 
     const handleContractAddressChange = (event) => {
-        setContractAddressInput(event.target.value);
-        if (contractVerified || verificationError || verificationResult) {
-            setContractVerified(false);
-            setVerificationResult(null);
-            setVerificationError(null);
-            setDeploymentAttributed(false);
-            setDeploymentAttributionResult(null);
-            setDeploymentAttributionError(null);
+        if (labCompleted || contractVerified) {
+            return;
         }
+        const value = event.target.value;
+        setSession((prev) => {
+            const next = {
+                ...prev,
+                contractAddressInput: value,
+                verificationResult:
+                    prev.verificationError || prev.verificationResult
+                        ? null
+                        : prev.verificationResult,
+                verificationError:
+                    prev.verificationError || prev.verificationResult
+                        ? null
+                        : prev.verificationError,
+            };
+            sessionRef.current = next;
+            return next;
+        });
     };
 
     const verifyContract = async () => {
         if (!identityArgs.idToken) {
-            setVerificationError(copy.signInRequired ?? copy.walletRequired);
-            setContractVerified(false);
-            setVerificationResult(null);
+            setSession((prev) => {
+                const next = {
+                    ...prev,
+                    verificationError: copy.signInRequired ?? copy.walletRequired,
+                    contractVerified: false,
+                    verificationResult: null,
+                };
+                sessionRef.current = next;
+                return next;
+            });
             return;
         }
 
         const normalizedAddress = normalizeEvmAddress(contractAddressInput);
         if (!normalizedAddress) {
-            setVerificationError(copy.invalidAddress);
-            setContractVerified(false);
-            setVerificationResult(null);
+            setSession((prev) => {
+                const next = {
+                    ...prev,
+                    verificationError: copy.invalidAddress,
+                    contractVerified: false,
+                    verificationResult: null,
+                };
+                sessionRef.current = next;
+                return next;
+            });
             return;
         }
 
-        setVerifying(true);
-        setVerificationError(null);
-        setVerificationResult(null);
-        setContractVerified(false);
+        const started = beginCoding01Verify(sessionRef.current);
+        setSession(started.state);
+        sessionRef.current = started.state;
 
         try {
             const result = await postCoding01VerifyContract({
@@ -503,10 +626,37 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                 contractAddress: normalizedAddress,
             });
 
-            if (result.ok) {
-                setContractVerified(true);
-                setVerificationResult(result.data);
-                setContractAddressInput(result.data.contractAddress || normalizedAddress);
+            let appliedSuccess = false;
+            setSession((prev) => {
+                if (result.ok) {
+                    const applied = applyCoding01VerifySuccess(prev, started.meta, result.data);
+                    appliedSuccess = applied.applied;
+                    const finished = finishCoding01Verify(applied.state, started.meta.verifyOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+                if (
+                    started.meta.identityKey === prev.identityKey &&
+                    started.meta.statusGeneration === prev.statusGeneration &&
+                    started.meta.verifyOpId === prev.activeVerifyOpId
+                ) {
+                    const failed = {
+                        ...prev,
+                        verificationError:
+                            result.data?.message ||
+                            result.data?.error ||
+                            copy.failureTitle,
+                    };
+                    const finished = finishCoding01Verify(failed, started.meta.verifyOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+                const finished = finishCoding01Verify(prev, started.meta.verifyOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
+
+            if (appliedSuccess) {
                 if (import.meta.env.DEV && result.data?.identityKey) {
                     // eslint-disable-next-line no-console -- confirm evidence stored under expected identity
                     console.log("CODING01 VERIFY STORED UNDER", {
@@ -515,29 +665,72 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                         owner: progressOwner ?? null,
                     });
                 }
-            } else {
-                setVerificationError(
-                    result.data?.message ||
-                        result.data?.error ||
-                        copy.failureTitle
-                );
+                await refreshCoding01Status();
             }
         } catch {
-            setVerificationError(copy.failureTitle);
-        } finally {
-            setVerifying(false);
+            setSession((prev) => {
+                if (
+                    started.meta.identityKey === prev.identityKey &&
+                    started.meta.statusGeneration === prev.statusGeneration &&
+                    started.meta.verifyOpId === prev.activeVerifyOpId
+                ) {
+                    const failed = {
+                        ...prev,
+                        verificationError: copy.failureTitle,
+                    };
+                    const finished = finishCoding01Verify(failed, started.meta.verifyOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+                const finished = finishCoding01Verify(prev, started.meta.verifyOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
         }
+    };
+
+    const mapAttributeErrorMessage = (errorCode, fallbackMessage) => {
+        let message = mapCoding01AttributionError(errorCode, lang);
+        if (errorCode === "deployer_not_bound") {
+            message = copy.deploymentDeployerNotBound;
+        } else if (
+            errorCode === "explorer_unavailable" ||
+            errorCode === "rpc_confirmation_failed" ||
+            errorCode === "explorer_no_creation_data" ||
+            errorCode === "explorer_invalid_response" ||
+            errorCode === "explorer_http_error"
+        ) {
+            message =
+                errorCode === "explorer_unavailable"
+                    ? copy.deploymentExplorerUnavailable
+                    : copy.deploymentRpcFailed;
+        } else if (
+            errorCode === "invalid_existing_attribution" ||
+            errorCode === "attribution_conflict"
+        ) {
+            message = copy.deploymentInvalidAttribution;
+        } else if (!errorCode && fallbackMessage) {
+            message = fallbackMessage;
+        }
+        return message;
     };
 
     const attributeDeployment = async () => {
         if (!identityArgs.idToken) {
-            setDeploymentAttributionError(copy.signInRequired ?? copy.walletRequired);
+            setSession((prev) => {
+                const next = {
+                    ...prev,
+                    deploymentAttributionError: copy.signInRequired ?? copy.walletRequired,
+                };
+                sessionRef.current = next;
+                return next;
+            });
             return;
         }
 
-        setAttributingDeployment(true);
-        setDeploymentAttributionError(null);
-        setDeploymentAttributionResult(null);
+        const started = beginCoding01Attribute(sessionRef.current);
+        setSession(started.state);
+        sessionRef.current = started.state;
 
         try {
             const result = await postCoding01AttributeDeployment({
@@ -545,40 +738,152 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                 idToken: identityArgs.idToken,
             });
 
-            if (result.ok) {
-                setDeploymentAttributed(true);
-                setDeploymentAttributionResult(result.data);
-                setDeploymentAttributionError(null);
-            } else {
-                setDeploymentAttributed(false);
-                const errorCode = result.data?.error;
-                let message = copy.deploymentGenericFailure;
-                if (errorCode === "deployer_not_bound") {
-                    message = copy.deploymentDeployerNotBound;
-                } else if (errorCode === "explorer_unavailable") {
-                    message = copy.deploymentExplorerUnavailable;
-                } else if (
-                    errorCode === "rpc_confirmation_failed" ||
-                    errorCode === "explorer_no_creation_data"
-                ) {
-                    message = copy.deploymentRpcFailed;
-                } else if (result.data?.message) {
-                    message = result.data.message;
+            let appliedSuccess = false;
+            setSession((prev) => {
+                if (result.ok) {
+                    const applied = applyCoding01AttributeSuccess(prev, started.meta, result.data);
+                    appliedSuccess = applied.applied;
+                    const finished = finishCoding01Attribute(applied.state, started.meta.attributeOpId);
+                    sessionRef.current = finished;
+                    return finished;
                 }
-                setDeploymentAttributionError(message);
+                const applied = applyCoding01AttributeFailure(
+                    prev,
+                    started.meta,
+                    mapAttributeErrorMessage(result.data?.error, result.data?.message)
+                );
+                const finished = finishCoding01Attribute(applied.state, started.meta.attributeOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
+
+            if (appliedSuccess) {
+                await refreshCoding01Status();
             }
         } catch {
-            setDeploymentAttributionError(copy.deploymentGenericFailure);
-        } finally {
-            setAttributingDeployment(false);
+            setSession((prev) => {
+                const applied = applyCoding01AttributeFailure(
+                    prev,
+                    started.meta,
+                    copy.deploymentGenericFailure
+                );
+                const finished = finishCoding01Attribute(applied.state, started.meta.attributeOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
+        }
+    };
+
+    const resetVerification = async () => {
+        if (!identityArgs.idToken || labCompleted) {
+            return;
+        }
+        const expectedContractAddress =
+            normalizeEvmAddress(
+                verificationResult?.contractAddress || contractAddressInput
+            );
+        if (!expectedContractAddress) {
+            setSession((prev) => {
+                const next = {
+                    ...prev,
+                    resetError: mapCoding01ResetError("invalid_expected_contract", lang),
+                };
+                sessionRef.current = next;
+                return next;
+            });
+            return;
+        }
+
+        const started = beginCoding01Reset(sessionRef.current);
+        setSession(started.state);
+        sessionRef.current = started.state;
+
+        try {
+            const result = await postCoding01ResetVerification({
+                apiBase,
+                idToken: identityArgs.idToken,
+                expectedContractAddress,
+            });
+
+            let appliedSuccess = false;
+            let shouldRefreshConflict = false;
+            setSession((prev) => {
+                if (result.ok) {
+                    const applied = applyCoding01BackendResetSuccess(
+                        prev,
+                        started.meta,
+                        copy.resetSuccessNotice
+                    );
+                    appliedSuccess = applied.applied;
+                    const finished = finishCoding01Reset(applied.state, started.meta.resetOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+
+                if (
+                    started.meta.identityKey === prev.identityKey &&
+                    started.meta.statusGeneration === prev.statusGeneration &&
+                    started.meta.resetOpId === prev.activeResetOpId
+                ) {
+                    const errorCode = result.data?.error;
+                    shouldRefreshConflict = [
+                        "coding01_reset_conflict",
+                        "coding01_already_completed",
+                        "coding01_reset_blocked",
+                        "coding01_not_verified",
+                    ].includes(errorCode);
+                    const failed = {
+                        ...prev,
+                        resetError: mapCoding01ResetError(errorCode, lang),
+                        resetConfirmOpen: false,
+                    };
+                    const finished = finishCoding01Reset(failed, started.meta.resetOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+
+                const finished = finishCoding01Reset(prev, started.meta.resetOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
+
+            if (appliedSuccess || shouldRefreshConflict) {
+                await refreshCoding01Status();
+            }
+        } catch {
+            setSession((prev) => {
+                if (
+                    started.meta.identityKey === prev.identityKey &&
+                    started.meta.statusGeneration === prev.statusGeneration &&
+                    started.meta.resetOpId === prev.activeResetOpId
+                ) {
+                    const failed = {
+                        ...prev,
+                        resetError: mapCoding01ResetError(null, lang),
+                    };
+                    const finished = finishCoding01Reset(failed, started.meta.resetOpId);
+                    sessionRef.current = finished;
+                    return finished;
+                }
+                const finished = finishCoding01Reset(prev, started.meta.resetOpId);
+                sessionRef.current = finished;
+                return finished;
+            });
         }
     };
 
     const submitCheckpoint = () => {
         if (checkpointAnswer === null) return;
         const isCorrect = checkpointAnswer === copy.checkpointCorrectIndex;
-        setCheckpointSubmitted(true);
-        setCheckpointCorrect(isCorrect);
+        setSession((prev) => {
+            const next = {
+                ...prev,
+                checkpointSubmitted: true,
+                checkpointCorrect: isCorrect,
+            };
+            sessionRef.current = next;
+            return next;
+        });
     };
 
     const counterInterfaceDetected =
@@ -745,6 +1050,9 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                             <p className="mt-2 text-sm leading-7 text-slate-600 dark:text-slate-300">
                                 {copy.verifySectionDescription}
                             </p>
+                            <p className="mt-2 text-sm leading-7 text-slate-600 dark:text-slate-300">
+                                {copy.dualRequirementHint}
+                            </p>
 
                             <label className="mt-4 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                                 {copy.contractAddressLabel}
@@ -756,6 +1064,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                                 placeholder={copy.contractAddressPlaceholder}
                                 spellCheck={false}
                                 autoComplete="off"
+                                readOnly={contractVerified || labCompleted}
                                 className="mt-2 w-full rounded-xl border border-slate-300/70 bg-white px-4 py-3 font-mono text-sm text-slate-800 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-200/60 dark:border-white/10 dark:bg-slate-950/60 dark:text-slate-100 dark:focus:border-cyan-400/40 dark:focus:ring-cyan-400/20"
                             />
 
@@ -826,9 +1135,15 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                                     <button
                                         type="button"
                                         onClick={attributeDeployment}
-                                        disabled={attributingDeployment || deploymentAttributed}
+                                        disabled={
+                                            attributingDeployment ||
+                                            deploymentAttributed ||
+                                            labCompleted
+                                        }
                                         className={`mt-4 inline-flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold transition ${
-                                            attributingDeployment || deploymentAttributed
+                                            attributingDeployment ||
+                                            deploymentAttributed ||
+                                            labCompleted
                                                 ? "cursor-not-allowed border border-slate-200/70 bg-slate-100 text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
                                                 : "border border-cyan-300/70 bg-cyan-50 text-cyan-700 hover:bg-cyan-100 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/15"
                                         }`}
@@ -840,6 +1155,8 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                                             </>
                                         ) : deploymentAttributed ? (
                                             copy.deploymentAlreadyVerified
+                                        ) : deploymentAttributionError ? (
+                                            copy.deploymentRetryButton
                                         ) : (
                                             copy.deploymentAttributeButton
                                         )}
@@ -858,6 +1175,14 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                                         </div>
                                     )}
 
+                                    {!deploymentAttributed &&
+                                        !deploymentAttributionError &&
+                                        !labCompleted && (
+                                        <p className="mt-3 text-sm leading-7 text-slate-600 dark:text-slate-300">
+                                            {copy.missingAttributionHint}
+                                        </p>
+                                    )}
+
                                     {deploymentAttributionError && !deploymentAttributed && (
                                         <div className="mt-4 rounded-xl border border-amber-300/60 bg-amber-50 px-4 py-3 text-sm leading-7 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
                                             <div className="flex items-start gap-2 font-semibold">
@@ -866,6 +1191,107 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                                             </div>
                                         </div>
                                     )}
+
+                                    {attributionStatusRetryAvailable && statusRefreshError && (
+                                        <div className="mt-4 space-y-3 rounded-xl border border-amber-300/60 bg-amber-50 px-4 py-3 text-sm leading-7 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
+                                            <div className="flex items-start gap-2 font-semibold">
+                                                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                                <span>{copy.statusRefreshFailed}</span>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    void refreshCoding01Status();
+                                                }}
+                                                className="inline-flex w-full items-center justify-center rounded-full border border-cyan-300/70 bg-cyan-50 px-4 py-2 text-sm font-semibold text-cyan-700 transition hover:bg-cyan-100 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100"
+                                            >
+                                                {copy.statusRefreshRetryButton}
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {verificationResetEligible && !labCompleted && (
+                                <div className="mt-4 rounded-2xl border border-slate-200/70 bg-white px-4 py-4 dark:border-white/10 dark:bg-slate-950/40">
+                                    {!resetConfirmOpen ? (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setSession((prev) => {
+                                                    const next = {
+                                                        ...prev,
+                                                        resetError: null,
+                                                        resetConfirmOpen: true,
+                                                    };
+                                                    sessionRef.current = next;
+                                                    return next;
+                                                });
+                                            }}
+                                            disabled={resettingVerification}
+                                            className="inline-flex w-full items-center justify-center gap-2 rounded-full border border-slate-300/70 bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-100 dark:hover:bg-white/[0.08]"
+                                        >
+                                            {copy.useDifferentContractButton}
+                                        </button>
+                                    ) : (
+                                        <div className="space-y-3">
+                                            <h5 className="text-sm font-semibold text-slate-900 dark:text-white">
+                                                {copy.useDifferentContractConfirmTitle}
+                                            </h5>
+                                            <p className="text-sm leading-7 text-slate-600 dark:text-slate-300">
+                                                {copy.useDifferentContractConfirmBody}
+                                            </p>
+                                            <div className="flex flex-col gap-2 sm:flex-row">
+                                                <button
+                                                    type="button"
+                                                    onClick={resetVerification}
+                                                    disabled={resettingVerification}
+                                                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-full border border-amber-300/70 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-900 transition hover:bg-amber-100 dark:border-amber-400/25 dark:bg-amber-400/10 dark:text-amber-100"
+                                                >
+                                                    {resettingVerification ? (
+                                                        <>
+                                                            <Loader2 className="h-4 w-4 animate-spin" />
+                                                            {copy.useDifferentContractWorking}
+                                                        </>
+                                                    ) : (
+                                                        copy.useDifferentContractConfirm
+                                                    )}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSession((prev) => {
+                                                            const next = {
+                                                                ...prev,
+                                                                resetConfirmOpen: false,
+                                                            };
+                                                            sessionRef.current = next;
+                                                            return next;
+                                                        });
+                                                    }}
+                                                    disabled={resettingVerification}
+                                                    className="inline-flex flex-1 items-center justify-center rounded-full border border-slate-300/70 bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-100"
+                                                >
+                                                    {copy.useDifferentContractCancel}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {resetError && (
+                                <div className="mt-4 rounded-xl border border-amber-300/60 bg-amber-50 px-4 py-3 text-sm leading-7 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
+                                    <div className="flex items-start gap-2 font-semibold">
+                                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                        <span>{resetError}</span>
+                                    </div>
+                                </div>
+                            )}
+
+                            {resetNotice && !contractVerified && (
+                                <div className="mt-4 rounded-xl border border-emerald-300/60 bg-emerald-50 px-4 py-3 text-sm leading-7 text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">
+                                    {resetNotice}
                                 </div>
                             )}
 
@@ -971,7 +1397,16 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                     <button
                         key={option}
                         type="button"
-                        onClick={() => setCheckpointAnswer(index)}
+                        onClick={() => {
+                            setSession((prev) => {
+                                const next = {
+                                    ...prev,
+                                    checkpointAnswer: index,
+                                };
+                                sessionRef.current = next;
+                                return next;
+                            });
+                        }}
                         className={`w-full rounded-2xl border px-4 py-3 text-left text-sm transition ${checkpointAnswer === index
                             ? "border-cyan-300/70 bg-cyan-50 text-cyan-700 dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-100"
                             : "border-slate-200/70 bg-white text-slate-700 hover:bg-slate-100 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.06]"
@@ -1005,7 +1440,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
                 </div>
             )}
 
-            {isComplete && (
+            {firstTimeClaimEligible && (
                 <div className="mt-5 rounded-2xl border border-emerald-300/60 bg-emerald-50 px-4 py-4 text-sm leading-7 text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">
                     {copy.checkpointReadyToClaim}
                 </div>
@@ -1013,7 +1448,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
         </div>
     );
 
-    const completionContent = isComplete ? (
+    const completionContent = showCompletionSection ? (
         <LabCompletionClaim
             labId="coding01"
             title={copy.completeLabel}
@@ -1024,6 +1459,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
             backLabel={copy.backLabel}
             completedLabel={copy.allStepsCompleted}
             language={lang}
+            initiallyCompleted={labCompleted === true}
         />
     ) : null;
 
@@ -1039,7 +1475,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
             backHref={copy.backHref}
             labsOverviewPath={copy.labsOverviewPath}
             kicker={copy.kicker}
-            statusBadge={isComplete ? copy.allStepsCompleted : null}
+            statusBadge={showCompletionSection ? copy.allStepsCompleted : null}
             heroBottom={<CodingLab01SetupSection lang={lang} compact />}
             steps={stepItems}
             currentStep={currentStep}
@@ -1048,7 +1484,7 @@ export default function CodingLabInteraction1({ lang = "en" }) {
             takeawaysContent={takeawaysContent}
             checkpointContent={checkpointContent}
             completionContent={completionContent}
-            showCompletionSection={isComplete}
+            showCompletionSection={showCompletionSection}
             wrapSimulatorSection={false}
             labels={{
                 headerPill: "🧪 Web3Edu · Coding Lab",
