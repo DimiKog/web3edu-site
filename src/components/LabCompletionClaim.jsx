@@ -9,6 +9,7 @@ import {
     getWeb3eduBackendUrl,
 } from "../lib/web3eduBackend.js";
 import { getEducationalIdentityInput, getLabsStatusReadIdentity, postLabsStart, postLabsComplete } from "../utils/labWriteApi.js";
+import { mapCoding01CompletionError } from "../utils/coding01Eligibility.js";
 import { mapCoding02EvidenceError } from "../utils/coding02Evidence.js";
 
 const COPY = {
@@ -59,6 +60,12 @@ export default function LabCompletionClaim({
     labTitle = null,
     claimButtonLabel = null,
     claimingButtonLabel = null,
+    /**
+     * When true (Coding01 authoritative labCompleted), render as already
+     * completed without exposing a claim button or awarding XP/celebration —
+     * even if the secondary /labs/status request fails.
+     */
+    initiallyCompleted = false,
 }) {
     const labels = COPY[language] || COPY.en;
     const BACKEND = getWeb3eduBackendUrl();
@@ -85,16 +92,51 @@ export default function LabCompletionClaim({
     );
 
     const [claiming, setClaiming] = useState(false);
-    const [claimed, setClaimed] = useState(false);
+    const [claimed, setClaimed] = useState(Boolean(initiallyCompleted));
     const [error, setError] = useState(null);
-    const [checkingStatus, setCheckingStatus] = useState(true);
+    const [checkingStatus, setCheckingStatus] = useState(!initiallyCompleted);
     const [completedAt, setCompletedAt] = useState(null);
     const [showCelebration, setShowCelebration] = useState(false);
     const [showFeedback, setShowFeedback] = useState(false);
 
     useEffect(() => {
+        if (initiallyCompleted) {
+            setClaimed(true);
+            setCheckingStatus(false);
+            setShowCelebration(false);
+        }
+    }, [initiallyCompleted]);
+
+    useEffect(() => {
         if (!labId) {
             setCheckingStatus(false);
+            return;
+        }
+        if (initiallyCompleted) {
+            // Authoritative completed presentation already applied; optional
+            // secondary status may enrich completedAt but must never reopen claim.
+            if (!identityAddress) {
+                setCheckingStatus(false);
+                return;
+            }
+            const enrichCompletedAt = async () => {
+                try {
+                    const res = await fetch(
+                        buildLabsStatusUrl(identityAddress, labId, null)
+                    );
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (data.completed === true && data.completedAt) {
+                        setCompletedAt(data.completedAt);
+                    }
+                } catch {
+                    /* non-fatal — keep initiallyCompleted claimed presentation */
+                } finally {
+                    setClaimed(true);
+                    setCheckingStatus(false);
+                }
+            };
+            void enrichCompletedAt();
             return;
         }
         if (!identityAddress) {
@@ -131,7 +173,7 @@ export default function LabCompletionClaim({
         };
 
         checkCompletion();
-    }, [identityAddress, labId, smartAccount, identityOwner]);
+    }, [identityAddress, labId, smartAccount, identityOwner, initiallyCompleted]);
 
     useEffect(() => {
         if (!showCelebration) return undefined;
@@ -215,7 +257,7 @@ export default function LabCompletionClaim({
     }, [checkingStatus, claimed, labId, address, ownerForWrites]);
 
     const handleClaimCompletion = async () => {
-        if (claimed) return;
+        if (claimed || initiallyCompleted) return;
 
         const idToken = identityArgs.idToken;
         if (!idToken || typeof idToken !== "string" || !idToken.trim()) {
@@ -269,6 +311,9 @@ export default function LabCompletionClaim({
                 const code = completePayload?.error;
                 if (labId === "coding02" && code) {
                     throw new Error(mapCoding02EvidenceError(code, language));
+                }
+                if (labId === "coding01" && code) {
+                    throw new Error(mapCoding01CompletionError(code, language));
                 }
                 throw new Error(code || "Backend rejected completion");
             }

@@ -1,3 +1,5 @@
+import { readCoding01AuthoritativeStatus } from "./coding01Eligibility.js";
+
 /**
  * Pure helpers for restoring persisted Coding01 verification state in the UI.
  * Display/session restoration only — does not mutate backend or infer contracts.
@@ -6,32 +8,55 @@
  * @returns {object|null}
  */
 export function applyCoding01Hydration(status) {
-    if (!status || status.ok !== true || status.verified !== true) {
+    const authoritative = readCoding01AuthoritativeStatus(status);
+    if (!authoritative.ok) {
         return null;
     }
 
-    const contractAddress = status.contractAddress || "";
+    // Legacy completed learners may lack active verification/attribution.
+    if (authoritative.verified !== true) {
+        if (authoritative.labCompleted !== true) {
+            return null;
+        }
+        return {
+            contractAddressInput: "",
+            contractVerified: false,
+            verificationResult: null,
+            deploymentAttributed: false,
+            deploymentAttributionResult: null,
+            labCompleted: true,
+            completionRequirementsMet: false,
+            verificationResetEligible: false,
+            verificationResetBlockReason: authoritative.verificationResetBlockReason,
+        };
+    }
+
+    const contractAddress = authoritative.contractAddress || "";
 
     return {
         contractAddressInput: contractAddress,
         contractVerified: true,
         verificationResult: {
             contractAddress,
-            verifiedAt: status.verifiedAt ?? null,
+            verifiedAt: authoritative.verifiedAt ?? null,
             matchesTemplate: true,
             alreadyVerified: true,
             message: "Coding Lab 01 Counter contract verified.",
         },
-        deploymentAttributed: status.deploymentAttributed === true,
+        deploymentAttributed: authoritative.deploymentAttributed === true,
         deploymentAttributionResult:
-            status.deploymentAttributed === true
+            authoritative.deploymentAttributed === true
                 ? {
                       alreadyAttributed: true,
                       contractAddress,
-                      deployerAddress: status.deployerAddress ?? null,
-                      deploymentTxHash: status.deploymentTxHash ?? null,
+                      deployerAddress: authoritative.deployerAddress ?? null,
+                      deploymentTxHash: authoritative.deploymentTxHash ?? null,
                   }
                 : null,
+        labCompleted: authoritative.labCompleted === true,
+        completionRequirementsMet: authoritative.completionRequirementsMet === true,
+        verificationResetEligible: authoritative.verificationResetEligible === true,
+        verificationResetBlockReason: authoritative.verificationResetBlockReason,
     };
 }
 
@@ -42,6 +67,7 @@ export function applyCoding01Hydration(status) {
 export function shouldShowDeploymentAttributionFromHydration(hydration) {
     return Boolean(
         hydration?.contractVerified &&
-            hydration.deploymentAttributed !== true
+            hydration.deploymentAttributed !== true &&
+            hydration.labCompleted !== true
     );
 }
