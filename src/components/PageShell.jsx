@@ -315,6 +315,8 @@ export default function PageShell({
     normalizedHash.startsWith("#/sbt-view") ||
     normalizedHash.startsWith("#/verify") ||
     normalizedHash.startsWith("#/settings") ||
+    normalizedHash.startsWith("#/integrations") ||
+    normalizedHash.startsWith("#/integrations-gr") ||
     normalizedHash.startsWith("#/admin");
 
   /** Routes wrapped by `Web3Layout` (where `Web3RouteControls` mounts). Keep in sync with `routeTable.jsx` web3.routes. */
@@ -325,7 +327,9 @@ export default function PageShell({
     normalizedHash.startsWith("#/dashboard") ||
     normalizedHash.startsWith("#/sbt-view") ||
     normalizedHash.startsWith("#/verify") ||
-    normalizedHash.startsWith("#/labs");
+    normalizedHash.startsWith("#/labs") ||
+    normalizedHash.startsWith("#/integrations") ||
+    normalizedHash.startsWith("#/integrations-gr");
 
   const showNavbarConnectWallet = !isConnected && !isJoinPage;
 
