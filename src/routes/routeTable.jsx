@@ -33,6 +33,8 @@ const OidcTestPage = lazy(() => import("../pages/OidcTestPage.jsx"));
 // Web3 pages
 const Settings = lazy(() => import("../pages/Settings.jsx"));
 const SettingsGR = lazy(() => import("../pages/SettingsGR.jsx"));
+const BesuHubConnection = lazy(() => import("../pages/BesuHubConnection.jsx"));
+const BesuHubConnectionGR = lazy(() => import("../pages/BesuHubConnectionGR.jsx"));
 const Join = lazy(() => import("../pages/Join.jsx"));
 const JoinGR = lazy(() => import("../pages/JoinGR.jsx"));
 const MintIdentity = lazy(() => import("../pages/MintIdentity.jsx"));
@@ -223,6 +225,8 @@ export const routeTable = {
       { path: "/dashboard-gr", component: DashboardGR },
       { path: "/settings", component: Settings },
       { path: "/settings-gr", component: SettingsGR },
+      { path: "/integrations/besu-hub", component: BesuHubConnection },
+      { path: "/integrations-gr/besu-hub", component: BesuHubConnectionGR },
       { path: "/sbt-view", component: SbtView },
       { path: "/sbt-view-gr", component: SbtViewGR },
       { path: "/verify/:address", component: VerifyIdentity },

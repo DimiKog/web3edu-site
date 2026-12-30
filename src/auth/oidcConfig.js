@@ -20,6 +20,13 @@ const STATIC = {
     loadUserInfo: true,
 };
 
+const LOCAL_POC_AUTHORITY = "http://127.0.0.1:8180/realms/besu-integration-poc";
+const LOCAL_FRONTEND_ORIGIN = "http://127.0.0.1:5173";
+
+function localValidationEnabled() {
+    return import.meta.env.VITE_M4C3_LOCAL_VALIDATION === "1";
+}
+
 export function createOidcConfig() {
     const origin =
         typeof window !== "undefined" ? window.location.origin : "http://localhost:5173";
@@ -27,6 +34,19 @@ export function createOidcConfig() {
     const clientIdFromEnv = import.meta.env.VITE_OIDC_CLIENT_ID;
     const redirectFromEnv = import.meta.env.VITE_OIDC_REDIRECT_URI;
     const postLogoutFromEnv = import.meta.env.VITE_OIDC_POST_LOGOUT_URI;
+    const localValidation = localValidationEnabled();
+
+    if (localValidation) {
+        if (authorityFromEnv !== LOCAL_POC_AUTHORITY) {
+            throw new Error("M4-C3 local validation requires the local PoC Keycloak authority");
+        }
+        if ((clientIdFromEnv || STATIC.client_id) !== "web3edu-frontend") {
+            throw new Error("M4-C3 local validation requires client_id web3edu-frontend");
+        }
+        if (typeof window !== "undefined" && window.location.origin !== LOCAL_FRONTEND_ORIGIN) {
+            throw new Error("M4-C3 local validation must be opened at http://127.0.0.1:5173");
+        }
+    }
 
     return {
         ...STATIC,

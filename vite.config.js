@@ -10,8 +10,28 @@ import {
   resolveApiIsolationKind,
 } from "./src/lib/localApiIsolation.js";
 import { createLocalApiProxyHandlers } from "./src/lib/localApiProxy.js";
+import {
+  injectLocalKeycloakConnectSrc,
+  shouldApplyLocalKeycloakCsp,
+} from "./src/lib/localCsp.js";
 
 const shouldAnalyze = process.env.ANALYZE === "true";
+
+/**
+ * Local M4-C3 CSP exception. Production HTML/nginx policy is unchanged.
+ */
+function localKeycloakCsp(enabled) {
+  return {
+    name: "m4c3-local-keycloak-csp",
+    transformIndexHtml: {
+      order: "pre",
+      handler(html) {
+        if (!enabled) return html;
+        return injectLocalKeycloakConnectSrc(html);
+      },
+    },
+  };
+}
 
 /**
  * Inject a preload for the public Hero LIGHT logo (static asset under public/).
@@ -104,6 +124,13 @@ export default defineConfig(({ command, mode, isPreview }) => {
   },
   plugins: [
     react(),
+    localKeycloakCsp(
+      shouldApplyLocalKeycloakCsp({
+        command,
+        isPreview: isPreview === true,
+        localValidationFlag: env.VITE_M4C3_LOCAL_VALIDATION,
+      })
+    ),
     preloadHeroLightLogo(),
     viteCompression({
       algorithm: "gzip",
